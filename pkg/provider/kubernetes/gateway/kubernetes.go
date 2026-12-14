@@ -32,10 +32,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ktypes "k8s.io/apimachinery/pkg/types"
-	kclientset "k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
-	gateclientset "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 )
 
 const (
@@ -126,6 +124,7 @@ type Provider struct {
 	NativeLBByDefault        bool             `description:"Defines whether to use Native Kubernetes load-balancing by default." json:"nativeLBByDefault,omitempty" toml:"nativeLBByDefault,omitempty" yaml:"nativeLBByDefault,omitempty" export:"true"`
 	CrossProviderNamespaces  *[]string        `description:"List of namespaces from which Gateway API routes are allowed to declare TraefikService backendRef references." json:"crossProviderNamespaces,omitempty" toml:"crossProviderNamespaces,omitempty" yaml:"crossProviderNamespaces,omitempty" export:"true"`
 	RetryMaxRequestBodyBytes int64            `description:"Defines the maximum request body size (in bytes) buffered for HTTPRoute retries. If negative, the limit is disabled." json:"retryMaxRequestBodyBytes,omitempty" toml:"retryMaxRequestBodyBytes,omitempty" yaml:"retryMaxRequestBodyBytes,omitempty" export:"true"`
+	InferenceExtension       bool             `description:"Toggles Gateway API Inference Extension support (InferencePool backends). Requires the InferencePool CRD." json:"inferenceExtension,omitempty" toml:"inferenceExtension,omitempty" yaml:"inferenceExtension,omitempty" export:"true"`
 
 	EntryPoints map[string]Entrypoint `json:"-" toml:"-" yaml:"-" label:"-" file:"-"`
 
@@ -595,27 +594,31 @@ func (p *Provider) newK8sClient(ctx context.Context) (*Client, error) {
 	}
 
 	var (
-		err       error
-		csKube    kclientset.Interface
-		csGateway gateclientset.Interface
+		err error
+		cs  *clientsets
 	)
 	switch {
 	case os.Getenv("KUBERNETES_SERVICE_HOST") != "" && os.Getenv("KUBERNETES_SERVICE_PORT") != "":
 		logger.Info().Str("endpoint", p.Endpoint).Msg("Creating in-cluster Provider client")
-		csKube, csGateway, err = newInClusterClientsets(p.Endpoint, p.QPS, p.Burst)
+		cs, err = newInClusterClientsets(p.Endpoint, p.QPS, p.Burst, p.InferenceExtension)
 	case os.Getenv("KUBECONFIG") != "":
 		logger.Info().Msgf("Creating cluster-external Provider client from KUBECONFIG %s", os.Getenv("KUBECONFIG"))
-		csKube, csGateway, err = newExternalClusterClientsetsFromFile(os.Getenv("KUBECONFIG"), p.QPS, p.Burst)
+		cs, err = newExternalClusterClientsetsFromFile(os.Getenv("KUBECONFIG"), p.QPS, p.Burst, p.InferenceExtension)
 	default:
 		logger.Info().Str("endpoint", p.Endpoint).Msg("Creating cluster-external Provider client")
-		csKube, csGateway, err = newExternalClusterClientsets(p.Endpoint, p.CertAuthFilePath, p.Token, p.QPS, p.Burst)
+		cs, err = newExternalClusterClientsets(p.Endpoint, p.CertAuthFilePath, p.Token, p.QPS, p.Burst, p.InferenceExtension)
 	}
 
 	if err != nil {
 		return nil, err
 	}
 
-	return NewClient(p, csKube, csGateway), nil
+	client := NewClient(p, cs.kube, cs.gateway)
+	if cs.inference != nil {
+		client.WithInference(cs.inference)
+	}
+
+	return client, nil
 }
 
 // loadHTTPAndGRPCRoutes loads the HTTPRoutes and the GRPCRoutes together, ordered by

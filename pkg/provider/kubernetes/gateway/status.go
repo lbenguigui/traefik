@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"reflect"
+	"slices"
 
 	"github.com/rs/zerolog/log"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -20,6 +22,7 @@ type StatusReport struct {
 	tcpRoutes          map[ktypes.NamespacedName]gatev1.RouteStatus
 	tlsRoutes          map[ktypes.NamespacedName]gatev1.RouteStatus
 	backendTLSPolicies map[ktypes.NamespacedName]gatev1.PolicyStatus
+	inferencePools     map[ktypes.NamespacedName][]inferencev1.ParentStatus
 
 	gatewayListeners []gatewayWithListeners
 }
@@ -34,6 +37,7 @@ func newStatusReport() *StatusReport {
 		tcpRoutes:          map[ktypes.NamespacedName]gatev1.RouteStatus{},
 		tlsRoutes:          map[ktypes.NamespacedName]gatev1.RouteStatus{},
 		backendTLSPolicies: map[ktypes.NamespacedName]gatev1.PolicyStatus{},
+		inferencePools:     map[ktypes.NamespacedName][]inferencev1.ParentStatus{},
 	}
 }
 
@@ -93,6 +97,8 @@ func (r *StatusReport) Flush(ctx context.Context, client *Client) {
 			logger.Warn().Err(err).Str("backend_tls_policy", name.Name).Str("namespace", name.Namespace).Msg("Unable to update BackendTLSPolicy status")
 		}
 	}
+
+	client.UpdateInferencePoolStatuses(ctx, r.inferencePools)
 }
 
 func (r *StatusReport) RecordGatewayClassStatus(gatewayClassName string, status gatev1.GatewayClassStatus) {
@@ -146,4 +152,14 @@ func (r *StatusReport) RecordBackendTLSPolicyStatus(policy ktypes.NamespacedName
 	r.backendTLSPolicies[policy] = gatev1.PolicyStatus{
 		Ancestors: append(ancestors, status), // Add the new status to the existing ancestors statuses.
 	}
+}
+
+// RecordInferencePoolStatus records the status of an InferencePool for one of its parents,
+// replacing the status recorded for the same parent.
+func (r *StatusReport) RecordInferencePoolStatus(pool ktypes.NamespacedName, status inferencev1.ParentStatus) {
+	parents := slices.DeleteFunc(r.inferencePools[pool], func(existing inferencev1.ParentStatus) bool {
+		return reflect.DeepEqual(existing.ParentRef, status.ParentRef)
+	})
+
+	r.inferencePools[pool] = append(parents, status)
 }

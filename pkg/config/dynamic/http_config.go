@@ -66,6 +66,7 @@ type Service struct {
 	Weighted            *WeightedRoundRobin  `json:"weighted,omitempty" toml:"weighted,omitempty" yaml:"weighted,omitempty" label:"-" export:"true"`
 	Mirroring           *Mirroring           `json:"mirroring,omitempty" toml:"mirroring,omitempty" yaml:"mirroring,omitempty" label:"-" export:"true"`
 	Failover            *Failover            `json:"failover,omitempty" toml:"failover,omitempty" yaml:"failover,omitempty" label:"-" export:"true"`
+	InferencePool       *InferencePool       `json:"inferencePool,omitempty" toml:"inferencePool,omitempty" yaml:"inferencePool,omitempty" label:"-" export:"true"`
 
 	Metadata *ServiceMetadata `json:"metadata,omitempty" toml:"-" yaml:"-" label:"-" file:"-" kv:"-"`
 }
@@ -258,6 +259,31 @@ type WeightedRoundRobin struct {
 	// load-balancing algorithm. In addition, if the parent of this service also has
 	// HealthCheck enabled, this service reports to its parent any status change.
 	HealthCheck *HealthCheck `json:"healthCheck,omitempty" toml:"healthCheck,omitempty" yaml:"healthCheck,omitempty" label:"allowEmpty" file:"allowEmpty" kv:"allowEmpty" export:"true"`
+}
+
+// Endpoint picker failure modes, as defined by the Gateway API Inference Extension.
+const (
+	EndpointPickerFailOpen  = "FailOpen"
+	EndpointPickerFailClose = "FailClose"
+)
+
+// +k8s:deepcopy-gen=true
+
+// InferencePool is a pool of model servers where an endpoint picker chooses the server of each request.
+type InferencePool struct {
+	EndpointPicker   EndpointPicker `json:"endpointPicker" toml:"endpointPicker" yaml:"endpointPicker" export:"true"`
+	Servers          []Server       `json:"servers,omitempty" toml:"servers,omitempty" yaml:"servers,omitempty" label-slice-as-struct:"server" export:"true"`
+	ServersTransport string         `json:"serversTransport,omitempty" toml:"serversTransport,omitempty" yaml:"serversTransport,omitempty" export:"true"`
+}
+
+// +k8s:deepcopy-gen=true
+
+// EndpointPicker is the external processing (ext_proc) service that picks the server of each request.
+type EndpointPicker struct {
+	// Address is the host:port of the gRPC endpoint picker service.
+	Address string `json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty"`
+	// FailureMode is FailOpen or FailClose, FailClose by default.
+	FailureMode string `json:"failureMode,omitempty" toml:"failureMode,omitempty" yaml:"failureMode,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

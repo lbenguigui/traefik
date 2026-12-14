@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,7 +19,9 @@ import (
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	kerror "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -31,6 +34,9 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
+	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
+	inferenceclientset "sigs.k8s.io/gateway-api-inference-extension/client-go/clientset/versioned"
+	inferenceinformers "sigs.k8s.io/gateway-api-inference-extension/client-go/informers/externalversions"
 	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
 	gateclientset "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 	gatescheme "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/scheme"
@@ -49,12 +55,15 @@ const (
 type Client struct {
 	csGateway gateclientset.Interface
 	csKube    kclientset.Interface
+	// csInference is nil when the Gateway API Inference Extension support is disabled.
+	csInference inferenceclientset.Interface
 
 	factoryNamespace    kinformers.SharedInformerFactory
 	factoryGatewayClass gateinformers.SharedInformerFactory
 	factoriesGateway    map[string]gateinformers.SharedInformerFactory
 	factoriesKube       map[string]kinformers.SharedInformerFactory
 	factoriesSecret     map[string]kinformers.SharedInformerFactory
+	factoriesInference  map[string]inferenceinformers.SharedInformerFactory
 
 	isNamespaceAll    bool
 	watchedNamespaces []string
@@ -78,7 +87,15 @@ func NewClient(provider *Provider, csKube kclientset.Interface, csGateway gatecl
 		factoriesSecret:  make(map[string]kinformers.SharedInformerFactory),
 		gatewayClass:     provider.GatewayClass,
 		labelSelector:    provider.LabelSelector,
+
+		factoriesInference: make(map[string]inferenceinformers.SharedInformerFactory),
 	}
+}
+
+// WithInference enables watching the Gateway API Inference Extension resources, with the given clientset.
+func (c *Client) WithInference(csInference inferenceclientset.Interface) *Client {
+	c.csInference = csInference
+	return c
 }
 
 // WatchAll starts namespace-specific controllers for all relevant kinds.
@@ -201,6 +218,30 @@ func (c *Client) WatchAll(ctx context.Context, namespaces []string, stopCh <-cha
 			return nil, err
 		}
 
+		if c.csInference != nil {
+			// The cache sync below never ends without the CRD or the RBAC, which would stall every route.
+			if _, err = c.csInference.InferenceV1().InferencePools(ns).List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
+				return nil, fmt.Errorf("listing InferencePools (is the CRD installed and is Traefik allowed to list them?): %w", err)
+			}
+			if _, err = c.csKube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
+				return nil, fmt.Errorf("listing pods, needed by InferencePools: %w", err)
+			}
+
+			// The pods are the endpoints of the InferencePools, which select them by labels.
+			err = addEventHandler(logger, factoryKube.Core().V1().Pods().Informer(), eventHandler)
+			if err != nil {
+				return nil, err
+			}
+
+			factoryInference := inferenceinformers.NewSharedInformerFactoryWithOptions(c.csInference, resyncPeriod, inferenceinformers.WithNamespace(ns), inferenceinformers.WithTransform(k8s.StripManagedFields))
+			err = addEventHandler(logger, factoryInference.Inference().V1().InferencePools().Informer(), eventHandler)
+			if err != nil {
+				return nil, err
+			}
+
+			c.factoriesInference[ns] = factoryInference
+		}
+
 		c.factoriesGateway[ns] = factoryGateway
 		c.factoriesKube[ns] = factoryKube
 		c.factoriesSecret[ns] = factorySecret
@@ -213,6 +254,9 @@ func (c *Client) WatchAll(ctx context.Context, namespaces []string, stopCh <-cha
 		c.factoriesGateway[ns].Start(stopCh)
 		c.factoriesKube[ns].Start(stopCh)
 		c.factoriesSecret[ns].Start(stopCh)
+		if factory, ok := c.factoriesInference[ns]; ok {
+			factory.Start(stopCh)
+		}
 	}
 
 	for t, ok := range c.factoryNamespace.WaitForCacheSync(stopCh) {
@@ -245,9 +289,36 @@ func (c *Client) WatchAll(ctx context.Context, namespaces []string, stopCh <-cha
 				return nil, fmt.Errorf("timed out waiting for controller caches to sync %s in namespace %q", t.String(), ns)
 			}
 		}
+
+		if factory, ok := c.factoriesInference[ns]; ok {
+			for t, ok := range factory.WaitForCacheSync(stopCh) {
+				if !ok {
+					return nil, fmt.Errorf("timed out waiting for controller caches to sync %s in namespace %q", t.String(), ns)
+				}
+			}
+		}
 	}
 
 	return eventCh, nil
+}
+
+// GetInferencePool returns the InferencePool with the given namespace and name.
+func (c *Client) GetInferencePool(namespace, name string) (*inferencev1.InferencePool, error) {
+	factory, ok := c.factoriesInference[c.lookupNamespace(namespace)]
+	if !ok || !c.isWatchedNamespace(namespace) {
+		return nil, fmt.Errorf("InferencePool %s/%s is not watched: the inference extension support is disabled or the namespace is not watched", namespace, name)
+	}
+
+	return factory.Inference().V1().InferencePools().Lister().InferencePools(namespace).Get(name)
+}
+
+// ListPods returns the pods of the given namespace matching the selector.
+func (c *Client) ListPods(namespace string, selector labels.Selector) ([]*corev1.Pod, error) {
+	if !c.isWatchedNamespace(namespace) {
+		return nil, fmt.Errorf("failed to list pods, namespace %s is not watched", namespace)
+	}
+
+	return c.factoriesKube[c.lookupNamespace(namespace)].Core().V1().Pods().Lister().Pods(namespace).List(selector)
 }
 
 func (c *Client) ListNamespaces(selector labels.Selector) ([]string, error) {
@@ -717,6 +788,78 @@ func (c *Client) UpdateBackendTLSPolicyStatus(ctx context.Context, policy ktypes
 	return nil
 }
 
+// UpdateInferencePoolStatuses sets the parents that Traefik manages on every watched InferencePool to the given ones,
+// which clears them from the InferencePools no longer referenced.
+func (c *Client) UpdateInferencePoolStatuses(ctx context.Context, statuses map[ktypes.NamespacedName][]inferencev1.ParentStatus) {
+	logger := log.Ctx(ctx)
+
+	for _, factory := range c.factoriesInference {
+		pools, err := factory.Inference().V1().InferencePools().Lister().List(labels.Everything())
+		if err != nil {
+			logger.Warn().Err(err).Msg("Unable to list InferencePools")
+			continue
+		}
+
+		for _, pool := range pools {
+			name := ktypes.NamespacedName{Namespace: pool.Namespace, Name: pool.Name}
+			if err := c.updateInferencePoolStatus(ctx, name, statuses[name]); err != nil {
+				logger.Warn().Err(err).Str("inference_pool", name.Name).Str("namespace", name.Namespace).Msg("Unable to update InferencePool status")
+			}
+		}
+	}
+}
+
+func (c *Client) updateInferencePoolStatus(ctx context.Context, name ktypes.NamespacedName, parents []inferencev1.ParentStatus) error {
+	// A stable order avoids rewriting an unchanged status.
+	parents = slices.SortedFunc(slices.Values(parents), func(a, b inferencev1.ParentStatus) int {
+		return cmp.Or(cmp.Compare(a.ParentRef.Namespace, b.ParentRef.Namespace), cmp.Compare(a.ParentRef.Name, b.ParentRef.Name))
+	})
+
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := c.GetInferencePool(name.Namespace, name.Name)
+		if err != nil {
+			return err
+		}
+
+		var desired []inferencev1.ParentStatus
+		for _, existing := range current.Status.Parents {
+			// Keep statuses added by other gateway controllers.
+			if existing.ControllerName != controllerName {
+				desired = append(desired, existing)
+			}
+		}
+
+		for _, parent := range parents {
+			// Start from the current conditions, so that the unchanged ones keep their transition time.
+			var conditions []metav1.Condition
+			for _, existing := range current.Status.Parents {
+				if existing.ControllerName == controllerName && reflect.DeepEqual(existing.ParentRef, parent.ParentRef) {
+					conditions = slices.Clone(existing.Conditions)
+				}
+			}
+
+			for _, condition := range parent.Conditions {
+				meta.SetStatusCondition(&conditions, condition)
+			}
+
+			parent.Conditions = conditions
+			desired = append(desired, parent)
+		}
+
+		if equality.Semantic.DeepEqual(current.Status.Parents, desired) {
+			return nil
+		}
+
+		current = current.DeepCopy()
+		current.Status.Parents = desired
+
+		// We have to return err itself here (not wrapped inside another error)
+		// so that RetryOnConflict can identify it correctly.
+		_, err = c.csInference.InferenceV1().InferencePools(name.Namespace).UpdateStatus(ctx, current, metav1.UpdateOptions{})
+		return err
+	})
+}
+
 func (c *Client) UpdateListenerSetStatus(ctx context.Context, listenerSet ktypes.NamespacedName, status gatev1.ListenerSetStatus) error {
 	if !c.isWatchedNamespace(listenerSet.Namespace) {
 		return fmt.Errorf("cannot update ListenerSet status %s/%s: namespace is not within watched namespaces", listenerSet.Namespace, listenerSet.Name)
@@ -862,56 +1005,73 @@ func newWatchErrorHandler(logger *zerolog.Logger) cache.WatchErrorHandler {
 	}
 }
 
-func createClientsetsFromConfig(c *rest.Config, qps, burst int) (kclientset.Interface, gateclientset.Interface, error) {
+// clientsets holds the clientsets the Provider client reads the resources from.
+type clientsets struct {
+	kube    kclientset.Interface
+	gateway gateclientset.Interface
+	// inference is nil when the Gateway API Inference Extension support is disabled.
+	inference inferenceclientset.Interface
+}
+
+func createClientsetsFromConfig(c *rest.Config, qps, burst int, inference bool) (*clientsets, error) {
 	c.QPS = float32(qps)
 	c.Burst = burst
 
 	csGateway, err := gateclientset.NewForConfig(c)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	csKube, err := kclientset.NewForConfig(c)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	return csKube, csGateway, nil
+	cs := &clientsets{kube: csKube, gateway: csGateway}
+
+	if inference {
+		cs.inference, err = inferenceclientset.NewForConfig(c)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return cs, nil
 }
 
 // newInClusterClientsets returns the clientsets of a Provider client that is expected to run
 // inside the cluster.
-func newInClusterClientsets(endpoint string, qps, burst int) (kclientset.Interface, gateclientset.Interface, error) {
+func newInClusterClientsets(endpoint string, qps, burst int, inference bool) (*clientsets, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create in-cluster configuration: %w", err)
+		return nil, fmt.Errorf("failed to create in-cluster configuration: %w", err)
 	}
 
 	if endpoint != "" {
 		config.Host = endpoint
 	}
 
-	return createClientsetsFromConfig(config, qps, burst)
+	return createClientsetsFromConfig(config, qps, burst, inference)
 }
 
-func newExternalClusterClientsetsFromFile(file string, qps, burst int) (kclientset.Interface, gateclientset.Interface, error) {
+func newExternalClusterClientsetsFromFile(file string, qps, burst int, inference bool) (*clientsets, error) {
 	configFromFlags, err := clientcmd.BuildConfigFromFlags("", file)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return createClientsetsFromConfig(configFromFlags, qps, burst)
+	return createClientsetsFromConfig(configFromFlags, qps, burst, inference)
 }
 
 // newExternalClusterClientsets returns the clientsets of a Provider client that may run outside of the cluster.
 // The endpoint parameter must not be empty.
-func newExternalClusterClientsets(endpoint, caFilePath string, token types.FileOrContent, qps, burst int) (kclientset.Interface, gateclientset.Interface, error) {
+func newExternalClusterClientsets(endpoint, caFilePath string, token types.FileOrContent, qps, burst int, inference bool) (*clientsets, error) {
 	if endpoint == "" {
-		return nil, nil, errors.New("endpoint missing for external cluster client")
+		return nil, errors.New("endpoint missing for external cluster client")
 	}
 
 	tokenData, err := token.Read()
 	if err != nil {
-		return nil, nil, fmt.Errorf("read token: %w", err)
+		return nil, fmt.Errorf("read token: %w", err)
 	}
 
 	config := &rest.Config{
@@ -922,13 +1082,13 @@ func newExternalClusterClientsets(endpoint, caFilePath string, token types.FileO
 	if caFilePath != "" {
 		caData, err := os.ReadFile(caFilePath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read CA file %s: %w", caFilePath, err)
+			return nil, fmt.Errorf("failed to read CA file %s: %w", caFilePath, err)
 		}
 
 		config.TLSClientConfig = rest.TLSClientConfig{CAData: caData}
 	}
 
-	return createClientsetsFromConfig(config, qps, burst)
+	return createClientsetsFromConfig(config, qps, burst, inference)
 }
 
 // mergeRouteParentStatuses returns the desired parentStatuses augmented with the current parentStatuses Traefik does not own.

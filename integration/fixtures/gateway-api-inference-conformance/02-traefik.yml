@@ -1,0 +1,82 @@
+---
+kind: GatewayClass
+apiVersion: gateway.networking.k8s.io/v1
+metadata:
+  name: traefik
+spec:
+  controllerName: traefik.io/gateway-controller
+
+---
+kind: Namespace
+apiVersion: v1
+metadata:
+  # The conformance suite waits for the Gateway data plane pods in the namespace of its Gateways.
+  name: inference-conformance-infra
+
+---
+kind: ServiceAccount
+apiVersion: v1
+metadata:
+  name: traefik
+  namespace: inference-conformance-infra
+
+---
+kind: Deployment
+apiVersion: apps/v1
+metadata:
+  name: traefik
+  namespace: inference-conformance-infra
+  labels:
+    app: traefik
+
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: traefik
+  template:
+    metadata:
+      labels:
+        app: traefik
+    spec:
+      serviceAccountName: traefik
+      containers:
+        - name: traefik
+          image: traefik/traefik:latest
+          imagePullPolicy: Never
+          args:
+            - --log.level=DEBUG
+            - --api.insecure
+            - --entrypoints.web.address=:80
+            - --entrypoints.traefik.address=:9000
+            # Route statuses are written as soon as the configuration is built, while
+            # the configuration itself waits out the throttling interval before reaching
+            # the routers. Conformance tests probe the data plane right after seeing the
+            # Accepted status, so the default 2s interval loses the race.
+            - --providers.providersThrottleDuration=0s
+            - --providers.kubernetesgateway.inferenceextension=true
+            - --providers.kubernetesgateway.statusaddress.service.namespace=inference-conformance-infra
+            - --providers.kubernetesgateway.statusaddress.service.name=traefik
+          ports:
+            - name: web
+              containerPort: 80
+            - name: traefik
+              containerPort: 9000
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik
+  namespace: inference-conformance-infra
+spec:
+  type: LoadBalancer
+  selector:
+    app: traefik
+  ports:
+    - port: 80
+      name: web
+      targetPort: web
+    - port: 9000
+      name: traefik
+      targetPort: traefik

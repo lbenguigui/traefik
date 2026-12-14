@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -385,6 +386,44 @@ func (p *Provider) loadService(ctx context.Context, gatewayName, gatewayNamespac
 			Reason:             string(gatev1.RouteReasonInvalidKind),
 			Message:            fmt.Sprintf("Cannot load filters on HTTPBackendRef %s/%s/%s/%s: %s", group, kind, namespace, backendRef.Name, err),
 		}
+	}
+
+	if group == groupInference && kind == kindInferencePool {
+		backendNotFound := func(message string) *metav1.Condition {
+			return &metav1.Condition{
+				Type:               string(gatev1.RouteConditionResolvedRefs),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: route.Generation,
+				LastTransitionTime: metav1.Now(),
+				Reason:             string(gatev1.RouteReasonBackendNotFound),
+				Message:            fmt.Sprintf("Cannot load HTTPBackendRef %s/%s/%s/%s: %s", group, kind, namespace, backendRef.Name, message),
+			}
+		}
+
+		pool, err := p.k8sClient.GetInferencePool(namespace, string(backendRef.Name))
+		if err != nil {
+			return serviceName, backendNotFound(err.Error())
+		}
+
+		poolConf, conditions := p.loadInferencePool(pool)
+		statusReport.RecordInferencePoolStatus(ktypes.NamespacedName{Namespace: pool.Namespace, Name: pool.Name}, inferencev1.ParentStatus{
+			ParentRef: inferencev1.ParentReference{
+				Group:     new(inferencev1.Group(gatev1.GroupName)),
+				Kind:      kindGateway,
+				Name:      inferencev1.ObjectName(gatewayName),
+				Namespace: inferencev1.Namespace(gatewayNamespace),
+			},
+			ControllerName: controllerName,
+			Conditions:     conditions,
+		})
+
+		if poolConf == nil {
+			return serviceName, backendNotFound("the InferencePool is not resolved, see its status")
+		}
+
+		conf.HTTP.Services[serviceName] = &dynamic.Service{InferencePool: poolConf, Middlewares: middlewares}
+
+		return serviceName, nil
 	}
 
 	// TODO may be we could incorporate this "ignored" case into the loadHTTPBackendRef.

@@ -28,6 +28,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/server/middleware"
 	"github.com/traefik/traefik/v3/pkg/server/provider"
 	"github.com/traefik/traefik/v3/pkg/server/recursion"
+	"github.com/traefik/traefik/v3/pkg/server/service/inferencepool"
 	"github.com/traefik/traefik/v3/pkg/server/service/loadbalancer/failover"
 	"github.com/traefik/traefik/v3/pkg/server/service/loadbalancer/hrw"
 	"github.com/traefik/traefik/v3/pkg/server/service/loadbalancer/leasttime"
@@ -182,6 +183,13 @@ func (m *Manager) BuildHTTP(rootCtx context.Context, serviceName string) (http.H
 	case conf.Failover != nil:
 		var err error
 		lb, err = m.getFailoverServiceHandler(ctx, serviceName, conf.Failover)
+		if err != nil {
+			conf.AddError(err, true)
+			return nil, err
+		}
+	case conf.InferencePool != nil:
+		var err error
+		lb, err = m.getInferencePoolServiceHandler(ctx, serviceName, conf)
 		if err != nil {
 			conf.AddError(err, true)
 			return nil, err
@@ -496,39 +504,10 @@ func (m *Manager) getLoadBalancerServiceHandler(ctx context.Context, serviceName
 		logger.Debug().Int(logs.ServerIndex, i).Str("URL", server.URL).
 			Msg("Creating server")
 
-		qualifiedSvcName := provider.GetQualifiedName(ctx, serviceName)
-
-		proxy, err := m.proxyBuilder.Build(service.ServersTransport, target, passHostHeader, server.PreservePath, flushInterval)
+		proxy, err := m.buildServerHandler(ctx, serviceName, service.ServersTransport, target, passHostHeader, server.PreservePath, flushInterval, passiveHealthChecker)
 		if err != nil {
-			return nil, fmt.Errorf("error building proxy for server URL %s: %w", server.URL, err)
+			return nil, err
 		}
-
-		if passiveHealthChecker != nil {
-			// If passive health check is enabled, we wrap the proxy with the passive health checker.
-			proxy = passiveHealthChecker.WrapHandler(ctx, proxy, target.String())
-		}
-
-		// The retry wrapping must be done just before the proxy handler,
-		// to make sure that the retry will not be triggered/disabled by
-		// middlewares in the chain.
-		proxy = retry.WrapHandler(proxy)
-
-		// Access logs, metrics, and tracing middlewares are idempotent if the associated signal is disabled.
-		proxy = accesslog.NewFieldHandler(proxy, accesslog.ServiceURL, target.String(), nil)
-		proxy = accesslog.NewFieldHandler(proxy, accesslog.ServiceAddr, target.Host, nil)
-		proxy = accesslog.NewFieldHandler(proxy, accesslog.ServiceName, qualifiedSvcName, accesslog.AddServiceFields)
-
-		metricsHandler := metricsMiddle.ServiceMetricsHandler(ctx, m.observabilityMgr.MetricsRegistry(), qualifiedSvcName)
-		metricsHandler = observability.WrapMiddleware(ctx, metricsHandler)
-
-		proxy, err = alice.New().
-			Append(metricsHandler).
-			Then(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("error wrapping metrics handler: %w", err)
-		}
-
-		proxy = observability.NewService(ctx, qualifiedSvcName, proxy)
 
 		lb.AddServer(server.URL, proxy, server)
 
@@ -557,6 +536,73 @@ func (m *Manager) getLoadBalancerServiceHandler(ctx context.Context, serviceName
 	}
 
 	return lb, nil
+}
+
+// buildServerHandler builds the handler that forwards requests to one server, with retry, access logs, metrics and tracing.
+func (m *Manager) buildServerHandler(ctx context.Context, serviceName, serversTransport string, target *url.URL, passHostHeader, preservePath bool, flushInterval time.Duration, passiveHealthChecker *healthcheck.PassiveServiceHealthChecker) (http.Handler, error) {
+	qualifiedSvcName := provider.GetQualifiedName(ctx, serviceName)
+
+	proxy, err := m.proxyBuilder.Build(serversTransport, target, passHostHeader, preservePath, flushInterval)
+	if err != nil {
+		return nil, fmt.Errorf("error building proxy for server URL %s: %w", target, err)
+	}
+
+	if passiveHealthChecker != nil {
+		// If passive health check is enabled, we wrap the proxy with the passive health checker.
+		proxy = passiveHealthChecker.WrapHandler(ctx, proxy, target.String())
+	}
+
+	// The retry wrapping must be done just before the proxy handler,
+	// to make sure that the retry will not be triggered/disabled by
+	// middlewares in the chain.
+	proxy = retry.WrapHandler(proxy)
+
+	// Access logs, metrics, and tracing middlewares are idempotent if the associated signal is disabled.
+	proxy = accesslog.NewFieldHandler(proxy, accesslog.ServiceURL, target.String(), nil)
+	proxy = accesslog.NewFieldHandler(proxy, accesslog.ServiceAddr, target.Host, nil)
+	proxy = accesslog.NewFieldHandler(proxy, accesslog.ServiceName, qualifiedSvcName, accesslog.AddServiceFields)
+
+	metricsHandler := metricsMiddle.ServiceMetricsHandler(ctx, m.observabilityMgr.MetricsRegistry(), qualifiedSvcName)
+	metricsHandler = observability.WrapMiddleware(ctx, metricsHandler)
+
+	proxy, err = alice.New().
+		Append(metricsHandler).
+		Then(proxy)
+	if err != nil {
+		return nil, fmt.Errorf("error wrapping metrics handler: %w", err)
+	}
+
+	return observability.NewService(ctx, qualifiedSvcName, proxy), nil
+}
+
+// getInferencePoolServiceHandler builds the handler of a pool of model servers fronted by an endpoint picker.
+func (m *Manager) getInferencePoolServiceHandler(ctx context.Context, serviceName string, info *runtime.ServiceInfo) (http.Handler, error) {
+	pool := info.InferencePool
+
+	serversTransport := pool.ServersTransport
+	if serversTransport != "" {
+		serversTransport = provider.GetQualifiedName(ctx, serversTransport)
+	}
+
+	servers := make(map[string]http.Handler, len(pool.Servers))
+	fallback := wrr.New(nil, false)
+	for _, server := range pool.Servers {
+		target, err := url.Parse(server.URL)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing server URL %s: %w", server.URL, err)
+		}
+
+		handler, err := m.buildServerHandler(ctx, serviceName, serversTransport, target, dynamic.DefaultPassHostHeader, server.PreservePath, time.Duration(dynamic.DefaultFlushInterval), nil)
+		if err != nil {
+			return nil, err
+		}
+
+		servers[target.Host] = handler
+		fallback.AddServer(server.URL, handler, server)
+		info.UpdateServerStatus(target.String(), runtime.StatusUp)
+	}
+
+	return inferencepool.New(ctx, pool.EndpointPicker, servers, fallback)
 }
 
 type serverBalancer interface {
