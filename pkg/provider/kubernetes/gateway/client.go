@@ -219,12 +219,9 @@ func (c *Client) WatchAll(ctx context.Context, namespaces []string, stopCh <-cha
 		}
 
 		if c.csInference != nil {
-			// The cache sync below never ends without the CRD or the RBAC, which would stall every route.
-			if _, err = c.csInference.InferenceV1().InferencePools(ns).List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
-				return nil, fmt.Errorf("listing InferencePools (is the CRD installed and is Traefik allowed to list them?): %w", err)
-			}
-			if _, err = c.csKube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
-				return nil, fmt.Errorf("listing pods, needed by InferencePools: %w", err)
+			factoryInference, err := k8s.NewInferencePoolInformerFactory(ctx, c.csInference, c.csKube, ns, resyncPeriod)
+			if err != nil {
+				return nil, err
 			}
 
 			// The pods are the endpoints of the InferencePools, which select them by labels.
@@ -233,7 +230,6 @@ func (c *Client) WatchAll(ctx context.Context, namespaces []string, stopCh <-cha
 				return nil, err
 			}
 
-			factoryInference := inferenceinformers.NewSharedInformerFactoryWithOptions(c.csInference, resyncPeriod, inferenceinformers.WithNamespace(ns), inferenceinformers.WithTransform(k8s.StripManagedFields))
 			err = addEventHandler(logger, factoryInference.Inference().V1().InferencePools().Informer(), eventHandler)
 			if err != nil {
 				return nil, err
@@ -788,9 +784,9 @@ func (c *Client) UpdateBackendTLSPolicyStatus(ctx context.Context, policy ktypes
 	return nil
 }
 
-// UpdateInferencePoolStatuses sets the parents that Traefik manages on every watched InferencePool to the given ones,
+// UpdateInferencePoolStatuses sets the parents of every watched InferencePool for the given Gateways,
 // which clears them from the InferencePools no longer referenced.
-func (c *Client) UpdateInferencePoolStatuses(ctx context.Context, statuses map[ktypes.NamespacedName][]inferencev1.ParentStatus) {
+func (c *Client) UpdateInferencePoolStatuses(ctx context.Context, statuses map[ktypes.NamespacedName][]inferencev1.ParentStatus, gateways []gatewayWithListeners) {
 	logger := log.Ctx(ctx)
 
 	for _, factory := range c.factoriesInference {
@@ -802,62 +798,11 @@ func (c *Client) UpdateInferencePoolStatuses(ctx context.Context, statuses map[k
 
 		for _, pool := range pools {
 			name := ktypes.NamespacedName{Namespace: pool.Namespace, Name: pool.Name}
-			if err := c.updateInferencePoolStatus(ctx, name, statuses[name]); err != nil {
+			if err := c.updateInferencePoolStatus(ctx, name, statuses[name], gateways); err != nil {
 				logger.Warn().Err(err).Str("inference_pool", name.Name).Str("namespace", name.Namespace).Msg("Unable to update InferencePool status")
 			}
 		}
 	}
-}
-
-func (c *Client) updateInferencePoolStatus(ctx context.Context, name ktypes.NamespacedName, parents []inferencev1.ParentStatus) error {
-	// A stable order avoids rewriting an unchanged status.
-	parents = slices.SortedFunc(slices.Values(parents), func(a, b inferencev1.ParentStatus) int {
-		return cmp.Or(cmp.Compare(a.ParentRef.Namespace, b.ParentRef.Namespace), cmp.Compare(a.ParentRef.Name, b.ParentRef.Name))
-	})
-
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current, err := c.GetInferencePool(name.Namespace, name.Name)
-		if err != nil {
-			return err
-		}
-
-		var desired []inferencev1.ParentStatus
-		for _, existing := range current.Status.Parents {
-			// Keep statuses added by other gateway controllers.
-			if existing.ControllerName != controllerName {
-				desired = append(desired, existing)
-			}
-		}
-
-		for _, parent := range parents {
-			// Start from the current conditions, so that the unchanged ones keep their transition time.
-			var conditions []metav1.Condition
-			for _, existing := range current.Status.Parents {
-				if existing.ControllerName == controllerName && reflect.DeepEqual(existing.ParentRef, parent.ParentRef) {
-					conditions = slices.Clone(existing.Conditions)
-				}
-			}
-
-			for _, condition := range parent.Conditions {
-				meta.SetStatusCondition(&conditions, condition)
-			}
-
-			parent.Conditions = conditions
-			desired = append(desired, parent)
-		}
-
-		if equality.Semantic.DeepEqual(current.Status.Parents, desired) {
-			return nil
-		}
-
-		current = current.DeepCopy()
-		current.Status.Parents = desired
-
-		// We have to return err itself here (not wrapped inside another error)
-		// so that RetryOnConflict can identify it correctly.
-		_, err = c.csInference.InferenceV1().InferencePools(name.Namespace).UpdateStatus(ctx, current, metav1.UpdateOptions{})
-		return err
-	})
 }
 
 func (c *Client) UpdateListenerSetStatus(ctx context.Context, listenerSet ktypes.NamespacedName, status gatev1.ListenerSetStatus) error {
@@ -891,6 +836,63 @@ func (c *Client) UpdateListenerSetStatus(ctx context.Context, listenerSet ktypes
 	}
 
 	return nil
+}
+
+// updateInferencePoolStatus replaces the parents whose Gateway is one of the given ones.
+func (c *Client) updateInferencePoolStatus(ctx context.Context, name ktypes.NamespacedName, parents []inferencev1.ParentStatus, gateways []gatewayWithListeners) error {
+	// A stable order avoids rewriting an unchanged status.
+	parents = slices.SortedFunc(slices.Values(parents), func(a, b inferencev1.ParentStatus) int {
+		return cmp.Or(cmp.Compare(a.ParentRef.Namespace, b.ParentRef.Namespace), cmp.Compare(a.ParentRef.Name, b.ParentRef.Name))
+	})
+
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := c.GetInferencePool(name.Namespace, name.Name)
+		if err != nil {
+			return err
+		}
+
+		// The parents keep their position, otherwise two Traefik instances would keep reordering them.
+		var desired []inferencev1.ParentStatus
+		missing := slices.Clone(parents)
+		for _, existing := range current.Status.Parents {
+			i := slices.IndexFunc(missing, func(parent inferencev1.ParentStatus) bool {
+				return existing.ControllerName == controllerName && reflect.DeepEqual(existing.ParentRef, parent.ParentRef)
+			})
+			if i >= 0 {
+				parent := missing[i]
+				missing = slices.Delete(missing, i, i+1)
+
+				// Start from the current conditions, so that the unchanged ones keep their transition time.
+				conditions := slices.Clone(existing.Conditions)
+				for _, condition := range parent.Conditions {
+					meta.SetStatusCondition(&conditions, condition)
+				}
+				parent.Conditions = conditions
+
+				desired = append(desired, parent)
+				continue
+			}
+
+			// As for the routes, keep the statuses of the other controllers, and of the Gateways that other Traefik instances manage.
+			owner := listenerOwner{Kind: kindGateway, Namespace: string(existing.ParentRef.Namespace), Name: string(existing.ParentRef.Name)}
+			if existing.ControllerName != controllerName || gatewayForOwner(gateways, owner) == nil {
+				desired = append(desired, existing)
+			}
+		}
+		desired = append(desired, missing...)
+
+		if equality.Semantic.DeepEqual(current.Status.Parents, desired) {
+			return nil
+		}
+
+		current = current.DeepCopy()
+		current.Status.Parents = desired
+
+		// We have to return err itself here (not wrapped inside another error)
+		// so that RetryOnConflict can identify it correctly.
+		_, err = c.csInference.InferenceV1().InferencePools(name.Namespace).UpdateStatus(ctx, current, metav1.UpdateOptions{})
+		return err
+	})
 }
 
 // lookupNamespace returns the lookup namespace listenerKey for the given namespace.
@@ -996,7 +998,11 @@ func newWatchErrorHandler(logger *zerolog.Logger) cache.WatchErrorHandler {
 		case errors.Is(err, io.ErrUnexpectedEOF):
 			logger.Debug().Err(err).Msgf("Watch of %s interrupted, restarting it", r.TypeDescription())
 		case kerror.IsNotFound(err):
-			logger.Error().Err(err).Msgf("Cannot list or watch %s, the resource is not served: install the Gateway API CRDs %s or later", r.TypeDescription(), minGatewayAPIVersion)
+			crds := fmt.Sprintf("Gateway API CRDs %s or later", minGatewayAPIVersion)
+			if r.TypeDescription() == fmt.Sprintf("%T", &inferencev1.InferencePool{}) {
+				crds = "Gateway API Inference Extension CRDs"
+			}
+			logger.Error().Err(err).Msgf("Cannot list or watch %s, the resource is not served: install the %s", r.TypeDescription(), crds)
 		case kerror.IsForbidden(err):
 			logger.Error().Err(err).Msgf("Cannot list or watch %s, the access is forbidden: update the Traefik RBAC for the Kubernetes Gateway API provider", r.TypeDescription())
 		default:

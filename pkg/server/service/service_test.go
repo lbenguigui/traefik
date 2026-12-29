@@ -3,16 +3,21 @@ package service
 import (
 	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/containous/alice"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/traefik/paerser/types"
@@ -21,6 +26,9 @@ import (
 	"github.com/traefik/traefik/v3/pkg/proxy/httputil"
 	"github.com/traefik/traefik/v3/pkg/server/provider"
 	"github.com/traefik/traefik/v3/pkg/testhelpers"
+	"github.com/traefik/traefik/v3/pkg/types"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 func TestGetLoadBalancer(t *testing.T) {
@@ -680,6 +688,193 @@ func TestGetMirrorServiceHandler_streamBody(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestGetInferencePoolServiceHandler_failOpen(t *testing.T) {
+	newServer := func(name string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("X-From", name)
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	readyURL, notReadyURL := newServer("ready"), newServer("not-ready")
+
+	// Nothing listens on this address anymore, so the endpoint picker is down.
+	picker := httptest.NewServer(http.NotFoundHandler())
+	pickerAddress := picker.Listener.Addr().String()
+	picker.Close()
+
+	testCases := []struct {
+		desc           string
+		failureMode    string
+		servers        []dynamic.Server
+		expectedStatus int
+	}{
+		{
+			desc:           "FailOpen only uses the ready servers",
+			failureMode:    dynamic.EndpointPickerFailOpen,
+			servers:        []dynamic.Server{{URL: notReadyURL, Fenced: true}, {URL: readyURL}},
+			expectedStatus: http.StatusOK,
+		},
+		{
+			desc:           "FailOpen without any ready server",
+			failureMode:    dynamic.EndpointPickerFailOpen,
+			servers:        []dynamic.Server{{URL: notReadyURL, Fenced: true}},
+			expectedStatus: http.StatusServiceUnavailable,
+		},
+		{
+			desc:           "FailClose",
+			servers:        []dynamic.Server{{URL: readyURL}},
+			expectedStatus: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			pb := httputil.NewProxyBuilder(&transportManagerMock{}, nil)
+			manager := NewManager(map[string]*runtime.ServiceInfo{
+				"pool@file": {Service: &dynamic.Service{InferencePool: &dynamic.InferencePool{
+					EndpointPicker: dynamic.EndpointPicker{Address: pickerAddress, FailureMode: test.failureMode},
+					Servers:        test.servers,
+				}}},
+			}, nil, nil, &transportManagerMock{}, pb)
+
+			handler, err := manager.BuildHTTP(t.Context(), "pool@file")
+			require.NoError(t, err)
+
+			for range 4 {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "http://callme/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
+
+				require.Equal(t, test.expectedStatus, recorder.Code)
+				if test.expectedStatus == http.StatusOK {
+					assert.Equal(t, "ready", recorder.Header().Get("X-From"))
+				}
+			}
+		})
+	}
+}
+
+func TestGetInferencePoolServiceHandler_unknownPickerServersTransport(t *testing.T) {
+	transportManager := NewTransportManager(nil, false)
+	manager := NewManager(map[string]*runtime.ServiceInfo{
+		"pool@file": {Service: &dynamic.Service{InferencePool: &dynamic.InferencePool{
+			EndpointPicker: dynamic.EndpointPicker{Address: "127.0.0.1:1", ServersTransport: "unknown"},
+		}}},
+	}, nil, nil, transportManager, httputil.NewProxyBuilder(transportManager, nil))
+
+	// The connection must not silently be unverified.
+	_, err := manager.BuildHTTP(t.Context(), "pool@file")
+	require.ErrorContains(t, err, "unknown@file")
+}
+
+// pickerMock is an endpoint picker that always picks the same endpoint.
+type pickerMock struct {
+	extprocv3.UnimplementedExternalProcessorServer
+
+	endpoint string
+}
+
+func (p pickerMock) Process(srv extprocv3.ExternalProcessor_ProcessServer) error {
+	if _, err := srv.Recv(); err != nil {
+		return err
+	}
+
+	return srv.Send(&extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestHeaders{
+		RequestHeaders: &extprocv3.HeadersResponse{Response: &extprocv3.CommonResponse{
+			HeaderMutation: &extprocv3.HeaderMutation{SetHeaders: []*corev3.HeaderValueOption{
+				{Header: &corev3.HeaderValue{Key: "x-gateway-destination-endpoint", RawValue: []byte(p.endpoint)}},
+			}},
+		}},
+	}})
+}
+
+func TestGetInferencePoolServiceHandler_pickerCertificate(t *testing.T) {
+	modelServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(modelServer.Close)
+
+	// Only used for its self-signed certificate.
+	tlsServer := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tlsServer.Close)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	picker := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: tlsServer.TLS.Certificates})))
+	extprocv3.RegisterExternalProcessorServer(picker, pickerMock{endpoint: modelServer.Listener.Addr().String()})
+	go func() { _ = picker.Serve(listener) }()
+	t.Cleanup(picker.Stop)
+
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.Certificate().Raw})
+
+	testCases := []struct {
+		desc           string
+		transport      *dynamic.ServersTransport
+		expectedStatus int
+	}{
+		{
+			desc:           "untrusted certificate",
+			transport:      &dynamic.ServersTransport{},
+			expectedStatus: http.StatusServiceUnavailable,
+		},
+		{
+			desc:           "trusted certificate",
+			transport:      &dynamic.ServersTransport{RootCAs: []types.FileOrContent{types.FileOrContent(certificate)}},
+			expectedStatus: http.StatusOK,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+
+			transportManager := NewTransportManager(nil, false)
+			transportManager.Update(map[string]*dynamic.ServersTransport{"default@internal": {}, "picker@file": test.transport})
+
+			manager := NewManager(map[string]*runtime.ServiceInfo{
+				"pool@file": {Service: &dynamic.Service{InferencePool: &dynamic.InferencePool{
+					EndpointPicker: dynamic.EndpointPicker{Address: listener.Addr().String(), ServersTransport: "picker@file"},
+					Servers:        []dynamic.Server{{URL: modelServer.URL}},
+				}}},
+			}, nil, nil, transportManager, httputil.NewProxyBuilder(transportManager, nil))
+
+			handler, err := manager.BuildHTTP(t.Context(), "pool@file")
+			require.NoError(t, err)
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://callme", http.NoBody))
+
+			assert.Equal(t, test.expectedStatus, recorder.Code)
+		})
+	}
+}
+
+// transportRecorder is a ProxyBuilder that records the servers transport of each target.
+type transportRecorder map[string]string
+
+func (r transportRecorder) Build(cfgName string, target *url.URL, _, _ bool, _ time.Duration) (http.Handler, error) {
+	r[target.String()] = cfgName
+	return http.NotFoundHandler(), nil
+}
+
+func (r transportRecorder) Update(map[string]*dynamic.ServersTransport) {}
+
+func TestGetInferencePoolServiceHandler_servers(t *testing.T) {
+	info := &runtime.ServiceInfo{Service: &dynamic.Service{InferencePool: &dynamic.InferencePool{
+		EndpointPicker:   dynamic.EndpointPicker{Address: "127.0.0.1:1"},
+		ServersTransport: "servers@file",
+		Servers:          []dynamic.Server{{URL: "http://10.0.0.1:8000"}, {URL: "http://10.0.0.2:8000", Fenced: true}},
+	}}}
+
+	transports := transportRecorder{}
+	manager := NewManager(map[string]*runtime.ServiceInfo{"pool@file": info}, nil, nil, &transportManagerMock{}, transports)
+
+	_, err := manager.BuildHTTP(t.Context(), "pool@file")
+	require.NoError(t, err)
+
+	assert.Equal(t, transportRecorder{"http://10.0.0.1:8000": "servers@file", "http://10.0.0.2:8000": "servers@file"}, transports)
+	assert.Equal(t, map[string]string{"http://10.0.0.1:8000": runtime.StatusUp, "http://10.0.0.2:8000": runtime.StatusUp}, info.GetAllStatus())
 }
 
 func TestGetServiceHandler_Headers(t *testing.T) {

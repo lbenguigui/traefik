@@ -137,15 +137,17 @@ type TLSStoreRef struct {
 
 // LoadBalancerSpec defines the desired state of LoadBalancer.
 // It can reference either a Kubernetes Service object (a load-balancer of servers),
-// or a TraefikService object (a load-balancer of Traefik services).
+// a TraefikService object (a load-balancer of Traefik services),
+// or an InferencePool object (a pool of model servers fronted by an endpoint picker).
 type LoadBalancerSpec struct {
-	// Name defines the name of the referenced Kubernetes Service or TraefikService.
-	// The differentiation between the two is specified in the Kind field.
+	// Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+	// The differentiation between them is specified in the Kind field.
 	Name string `json:"name"`
 	// Kind defines the kind of the Service.
-	// +kubebuilder:validation:Enum=Service;TraefikService
+	// With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
+	// +kubebuilder:validation:Enum=Service;TraefikService;InferencePool
 	Kind string `json:"kind,omitempty"`
-	// Namespace defines the namespace of the referenced Kubernetes Service or TraefikService.
+	// Namespace defines the namespace of the referenced Kubernetes Service, TraefikService or InferencePool.
 	Namespace string `json:"namespace,omitempty"`
 	// Middlewares defines the list of references to Middleware resources to apply to the service.
 	Middlewares []MiddlewareRef `json:"middlewares,omitempty"`
@@ -172,8 +174,13 @@ type LoadBalancerSpec struct {
 	ResponseForwarding *ResponseForwarding `json:"responseForwarding,omitempty"`
 	// ServersTransport defines the name of ServersTransport resource to use.
 	// It allows to configure the transport between Traefik and your servers.
-	// Can only be used on a Kubernetes Service.
+	// Can only be used on a Kubernetes Service or an InferencePool.
 	ServersTransport string `json:"serversTransport,omitempty"`
+	// EndpointPickerServersTransport defines the name of the ServersTransport resource
+	// whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+	// By default, the certificate of the endpoint picker is not verified.
+	// Can only be used on an InferencePool.
+	EndpointPickerServersTransport string `json:"endpointPickerServersTransport,omitempty"`
 	// Weight defines the weight and should only be specified when Name references a TraefikService object
 	// (and to be precise, one that embeds a Weighted Round Robin).
 	// +kubebuilder:validation:Minimum=0

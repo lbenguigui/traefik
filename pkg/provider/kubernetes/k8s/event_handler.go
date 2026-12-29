@@ -1,6 +1,9 @@
 package k8s
 
 import (
+	"maps"
+
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -52,7 +55,20 @@ func objChanged(oldObj, newObj any) bool {
 		return endpointSliceChanged(oldObj.(*discoveryv1.EndpointSlice), newObj.(*discoveryv1.EndpointSlice))
 	}
 
+	if oldPod, ok := oldObj.(*corev1.Pod); ok {
+		return podChanged(oldPod, newObj.(*corev1.Pod))
+	}
+
 	return true
+}
+
+// podChanged only compares what BuildInferencePoolService reads,
+// as the pods of the whole cluster are watched and their status is updated often.
+func podChanged(a, b *corev1.Pod) bool {
+	return !maps.Equal(a.Labels, b.Labels) ||
+		a.Status.PodIP != b.Status.PodIP ||
+		a.Status.Phase != b.Status.Phase ||
+		isPodReady(a) != isPodReady(b)
 }
 
 // In some Kubernetes versions leader election is done by updating an endpoint annotation every second,

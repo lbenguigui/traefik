@@ -388,40 +388,25 @@ func (p *Provider) loadService(ctx context.Context, gatewayName, gatewayNamespac
 		}
 	}
 
-	if group == groupInference && kind == kindInferencePool {
-		backendNotFound := func(message string) *metav1.Condition {
-			return &metav1.Condition{
-				Type:               string(gatev1.RouteConditionResolvedRefs),
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: route.Generation,
-				LastTransitionTime: metav1.Now(),
-				Reason:             string(gatev1.RouteReasonBackendNotFound),
-				Message:            fmt.Sprintf("Cannot load HTTPBackendRef %s/%s/%s/%s: %s", group, kind, namespace, backendRef.Name, message),
-			}
+	if p.InferenceExtension && group == inferencev1.GroupName && kind == kindInferencePool {
+		service, st, errCondition := p.loadInferencePoolBackend(gatewayName, gatewayNamespace, namespace, string(backendRef.Name), route, listener, statusReport)
+		if errCondition != nil {
+			return serviceName, errCondition
 		}
 
-		pool, err := p.k8sClient.GetInferencePool(namespace, string(backendRef.Name))
-		if err != nil {
-			return serviceName, backendNotFound(err.Error())
+		if st != nil {
+			service.InferencePool.EndpointPicker.ServersTransport = serviceName + "-endpoint-picker"
+			conf.HTTP.ServersTransports[service.InferencePool.EndpointPicker.ServersTransport] = st
 		}
 
-		poolConf, conditions := p.loadInferencePool(pool)
-		statusReport.RecordInferencePoolStatus(ktypes.NamespacedName{Namespace: pool.Namespace, Name: pool.Name}, inferencev1.ParentStatus{
-			ParentRef: inferencev1.ParentReference{
-				Group:     new(inferencev1.Group(gatev1.GroupName)),
-				Kind:      kindGateway,
-				Name:      inferencev1.ObjectName(gatewayName),
-				Namespace: inferencev1.Namespace(gatewayNamespace),
-			},
-			ControllerName: controllerName,
-			Conditions:     conditions,
-		})
-
-		if poolConf == nil {
-			return serviceName, backendNotFound("the InferencePool is not resolved, see its status")
+		if responseHeaderTimeout > 0 {
+			service.InferencePool.ServersTransport = serviceName
+			conf.HTTP.ServersTransports[serviceName] = withResponseHeaderTimeout(nil, route, ruleSource, responseHeaderTimeout)
 		}
 
-		conf.HTTP.Services[serviceName] = &dynamic.Service{InferencePool: poolConf, Middlewares: middlewares}
+		service.Middlewares = middlewares
+		service.Metadata.Kubernetes.Sources.Add(backendSource)
+		conf.HTTP.Services[serviceName] = service
 
 		return serviceName, nil
 	}
@@ -466,15 +451,7 @@ func (p *Provider) loadService(ctx context.Context, gatewayName, gatewayNamespac
 	}
 
 	if responseHeaderTimeout > 0 {
-		timeoutsSource := dynamic.MakeKubernetesRef(route, ruleSource.Path+"/timeouts")
-		if st == nil {
-			st = &dynamic.ServersTransport{Metadata: k8s.NewMetadata(timeoutsSource)}
-		}
-		st.Metadata.Kubernetes.Sources.Add(timeoutsSource)
-
-		st.ForwardingTimeouts = &dynamic.ForwardingTimeouts{}
-		st.ForwardingTimeouts.SetDefaults()
-		st.ForwardingTimeouts.ResponseHeaderTimeout = responseHeaderTimeout
+		st = withResponseHeaderTimeout(st, route, ruleSource, responseHeaderTimeout)
 	}
 
 	if st != nil {
@@ -633,15 +610,51 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 		}
 	}
 
-	backendTLSPolicies, err := p.k8sClient.ListBackendTLSPoliciesForService(namespace, string(backendRef.Name))
+	serversTransport, errCondition := p.loadBackendTLSPolicy(gatewayName, gatewayNamespace, namespace, string(backendRef.Name), svcPort.Name, route, listener, statusReport)
+	if errCondition != nil {
+		return nil, nil, nil, errCondition
+	}
+
+	lb := &dynamic.ServersLoadBalancer{}
+	lb.SetDefaults()
+
+	// If a ServersTransport is set, it means a BackendTLSPolicy matched the service port, and we can safely assume the protocol is HTTPS.
+	// When no ServersTransport is set, we need to determine the protocol based on the service port.
+	protocol := "https"
+	if serversTransport == nil {
+		protocol, err = getHTTPServiceProtocol(svcPort)
+		if err != nil {
+			return nil, nil, nil, &metav1.Condition{
+				Type:               string(gatev1.RouteConditionResolvedRefs),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: route.Generation,
+				LastTransitionTime: metav1.Now(),
+				Reason:             string(gatev1.RouteReasonUnsupportedProtocol),
+				Message:            fmt.Sprintf("Cannot load HTTPBackendRef %s/%s: %s", namespace, backendRef.Name, err),
+			}
+		}
+	}
+
+	for _, ba := range backendAddresses {
+		lb.Servers = append(lb.Servers, dynamic.Server{
+			URL: fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(ba.IP, strconv.Itoa(int(ba.Port)))),
+		})
+	}
+	return lb, serversTransport, metadata, nil
+}
+
+// loadBackendTLSPolicy builds the servers transport of the BackendTLSPolicy that targets the given service port,
+// and records the status of the policies for the Gateway of the route. The transport is nil when no policy matches.
+func (p *Provider) loadBackendTLSPolicy(gatewayName, gatewayNamespace, namespace, serviceName, portName string, route *gatev1.HTTPRoute, listener gatewayListener, statusReport *StatusReport) (*dynamic.ServersTransport, *metav1.Condition) {
+	backendTLSPolicies, err := p.k8sClient.ListBackendTLSPoliciesForService(namespace, serviceName)
 	if err != nil {
-		return nil, nil, nil, &metav1.Condition{
+		return nil, &metav1.Condition{
 			Type:               string(gatev1.RouteConditionResolvedRefs),
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: route.Generation,
 			LastTransitionTime: metav1.Now(),
 			Reason:             string(gatev1.RouteReasonRefNotPermitted),
-			Message:            fmt.Sprintf("Cannot list BackendTLSPolicies for Service %s/%s: %s", namespace, string(backendRef.Name), err),
+			Message:            fmt.Sprintf("Cannot list BackendTLSPolicies for Service %s/%s: %s", namespace, serviceName, err),
 		}
 	}
 
@@ -657,13 +670,13 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 	var serversTransport *dynamic.ServersTransport
 	for _, policy := range backendTLSPolicies {
 		for _, targetRef := range policy.Spec.TargetRefs {
-			// Skip targetRefs that doesn't match the backendRef,
+			// Skip targetRefs that doesn't match the service,
 			// since a BackendTLSPolicy can select multiple services.
-			if targetRef.Name != backendRef.Name {
+			if string(targetRef.Name) != serviceName {
 				continue
 			}
-			// Skip the targetRef if the sectionName doesn't match the backendRef port.
-			if targetRef.SectionName != nil && svcPort.Name != string(*targetRef.SectionName) {
+			// Skip the targetRef if the sectionName doesn't match the service port.
+			if targetRef.SectionName != nil && portName != string(*targetRef.SectionName) {
 				continue
 			}
 
@@ -742,13 +755,13 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 			// When something wen wrong during the loading of a ServersTransport,
 			// we stop here and return a route condition error.
 			if errReason != "" {
-				return nil, nil, nil, &metav1.Condition{
+				return nil, &metav1.Condition{
 					Type:               string(gatev1.RouteConditionResolvedRefs),
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: route.Generation,
 					LastTransitionTime: metav1.Now(),
 					Reason:             string(gatev1.RouteReasonRefNotPermitted),
-					Message:            fmt.Sprintf("Cannot apply BackendTLSPolicy for Service %s/%s: %s", namespace, string(backendRef.Name), errMessage),
+					Message:            fmt.Sprintf("Cannot apply BackendTLSPolicy for Service %s/%s: %s", namespace, serviceName, errMessage),
 				}
 			}
 
@@ -758,32 +771,7 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 		}
 	}
 
-	lb := &dynamic.ServersLoadBalancer{}
-	lb.SetDefaults()
-
-	// If a ServersTransport is set, it means a BackendTLSPolicy matched the service port, and we can safely assume the protocol is HTTPS.
-	// When no ServersTransport is set, we need to determine the protocol based on the service port.
-	protocol := "https"
-	if serversTransport == nil {
-		protocol, err = getHTTPServiceProtocol(svcPort)
-		if err != nil {
-			return nil, nil, nil, &metav1.Condition{
-				Type:               string(gatev1.RouteConditionResolvedRefs),
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: route.Generation,
-				LastTransitionTime: metav1.Now(),
-				Reason:             string(gatev1.RouteReasonUnsupportedProtocol),
-				Message:            fmt.Sprintf("Cannot load HTTPBackendRef %s/%s: %s", namespace, backendRef.Name, err),
-			}
-		}
-	}
-
-	for _, ba := range backendAddresses {
-		lb.Servers = append(lb.Servers, dynamic.Server{
-			URL: fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(ba.IP, strconv.Itoa(int(ba.Port)))),
-		})
-	}
-	return lb, serversTransport, metadata, nil
+	return serversTransport, nil
 }
 
 func (p *Provider) loadServersTransport(namespace string, policy *gatev1.BackendTLSPolicy, clientCertificates tls.Certificates) (*dynamic.ServersTransport, metav1.Condition) {
@@ -1467,4 +1455,19 @@ func (p *Provider) loadRequestMirror(ctx context.Context, gatewayName, gatewayNa
 		},
 		Metadata: k8s.NewMetadata(filterSource),
 	}, nil
+}
+
+// withResponseHeaderTimeout sets the response header timeout of the route rule on the servers transport, created when nil.
+func withResponseHeaderTimeout(st *dynamic.ServersTransport, route *gatev1.HTTPRoute, ruleSource dynamic.KubernetesRef, timeout ptypes.Duration) *dynamic.ServersTransport {
+	timeoutsSource := dynamic.MakeKubernetesRef(route, ruleSource.Path+"/timeouts")
+	if st == nil {
+		st = &dynamic.ServersTransport{Metadata: k8s.NewMetadata(timeoutsSource)}
+	}
+	st.Metadata.Kubernetes.Sources.Add(timeoutsSource)
+
+	st.ForwardingTimeouts = &dynamic.ForwardingTimeouts{}
+	st.ForwardingTimeouts.SetDefaults()
+	st.ForwardingTimeouts.ResponseHeaderTimeout = timeout
+
+	return st
 }

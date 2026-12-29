@@ -1,29 +1,74 @@
 package gateway
 
 import (
-	"errors"
 	"fmt"
-	"net"
-	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
-	corev1 "k8s.io/api/core/v1"
+	"github.com/traefik/traefik/v3/pkg/provider/kubernetes/k8s"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
+	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-const (
-	groupInference    = "inference.networking.k8s.io"
-	kindInferencePool = "InferencePool"
-)
+const kindInferencePool = "InferencePool"
 
-// loadInferencePool builds the service configuration of an InferencePool, its endpoint picker and its pods,
-// and the conditions of the InferencePool for its parent Gateway.
-// The configuration is nil when the InferencePool cannot be routed to.
-func (p *Provider) loadInferencePool(pool *inferencev1.InferencePool) (*dynamic.InferencePool, []metav1.Condition) {
+// loadInferencePoolBackend builds the service of the InferencePool that a route references,
+// with the servers transport of its endpoint picker, nil when no BackendTLSPolicy targets it.
+// It records the status of the InferencePool and of the policies for the Gateway of the route.
+func (p *Provider) loadInferencePoolBackend(gatewayName, gatewayNamespace, namespace, name string, route *gatev1.HTTPRoute, listener gatewayListener, statusReport *StatusReport) (*dynamic.Service, *dynamic.ServersTransport, *metav1.Condition) {
+	backendNotFound := func(message string) *metav1.Condition {
+		return &metav1.Condition{
+			Type:               string(gatev1.RouteConditionResolvedRefs),
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: route.Generation,
+			LastTransitionTime: metav1.Now(),
+			Reason:             string(gatev1.RouteReasonBackendNotFound),
+			Message:            fmt.Sprintf("Cannot load HTTPBackendRef %s/%s/%s/%s: %s", inferencev1.GroupName, kindInferencePool, namespace, name, message),
+		}
+	}
+
+	pool, err := p.k8sClient.GetInferencePool(namespace, name)
+	if err != nil {
+		return nil, nil, backendNotFound(err.Error())
+	}
+
+	service, conditions := p.loadInferencePool(pool)
+	statusReport.RecordInferencePoolStatus(ktypes.NamespacedName{Namespace: pool.Namespace, Name: pool.Name}, inferencev1.ParentStatus{
+		ParentRef: inferencev1.ParentReference{
+			Group:     new(inferencev1.Group(gatev1.GroupName)),
+			Kind:      kindGateway,
+			Name:      inferencev1.ObjectName(gatewayName),
+			Namespace: inferencev1.Namespace(gatewayNamespace),
+		},
+		ControllerName: controllerName,
+		Conditions:     conditions,
+	})
+
+	if service == nil {
+		return nil, nil, backendNotFound("the InferencePool is not resolved, see its status")
+	}
+
+	picker := pool.Spec.EndpointPickerRef
+	pickerService, err := p.k8sClient.GetService(namespace, string(picker.Name))
+	if err != nil {
+		return nil, nil, backendNotFound(err.Error())
+	}
+
+	// A policy can target a single port of the Service, by its name.
+	port, _ := k8s.EndpointPickerServicePort(pickerService, picker.Port.Number)
+
+	serversTransport, errCondition := p.loadBackendTLSPolicy(gatewayName, gatewayNamespace, namespace, pickerService.Name, port.Name, route, listener, statusReport)
+	if errCondition != nil {
+		return nil, nil, errCondition
+	}
+
+	return service, serversTransport, nil
+}
+
+// loadInferencePool builds the service of an InferencePool, and the conditions of the InferencePool for its parent Gateway.
+// The service is nil when the InferencePool cannot be routed to.
+func (p *Provider) loadInferencePool(pool *inferencev1.InferencePool) (*dynamic.Service, []metav1.Condition) {
 	accepted := metav1.Condition{
 		Type:               string(inferencev1.InferencePoolConditionAccepted),
 		Status:             metav1.ConditionTrue,
@@ -50,7 +95,7 @@ func (p *Provider) loadInferencePool(pool *inferencev1.InferencePool) (*dynamic.
 		return nil, []metav1.Condition{accepted, resolvedRefs}
 	}
 
-	conf, err := p.loadInferencePoolConfiguration(pool)
+	service, err := k8s.BuildInferencePoolService(p.k8sClient, pool, p.InferenceExtensionTimeout)
 	if err != nil {
 		resolvedRefs.Status = metav1.ConditionFalse
 		resolvedRefs.Reason = string(inferencev1.InferencePoolReasonInvalidExtensionRef)
@@ -59,80 +104,5 @@ func (p *Provider) loadInferencePool(pool *inferencev1.InferencePool) (*dynamic.
 		return nil, []metav1.Condition{accepted, resolvedRefs}
 	}
 
-	return conf, []metav1.Condition{accepted, resolvedRefs}
-}
-
-func (p *Provider) loadInferencePoolConfiguration(pool *inferencev1.InferencePool) (*dynamic.InferencePool, error) {
-	address, err := p.endpointPickerAddress(pool.Namespace, pool.Spec.EndpointPickerRef)
-	if err != nil {
-		return nil, err
-	}
-
-	matchLabels := make(labels.Set, len(pool.Spec.Selector.MatchLabels))
-	for key, value := range pool.Spec.Selector.MatchLabels {
-		matchLabels[string(key)] = string(value)
-	}
-
-	pods, err := p.k8sClient.ListPods(pool.Namespace, labels.SelectorFromSet(matchLabels))
-	if err != nil {
-		return nil, fmt.Errorf("listing InferencePool pods: %w", err)
-	}
-
-	scheme := "http"
-	if pool.Spec.AppProtocol == inferencev1.AppProtocolH2C {
-		scheme = "h2c"
-	}
-
-	var servers []dynamic.Server
-	for _, pod := range pods {
-		// Readiness is left to the endpoint picker: filtering here too would only make Traefik
-		// lag behind it, and reject the pods it picks as soon as they become ready.
-		if pod.Status.PodIP == "" {
-			continue
-		}
-
-		for _, port := range pool.Spec.TargetPorts {
-			servers = append(servers, dynamic.Server{
-				URL: fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(int(port.Number)))),
-			})
-		}
-	}
-
-	slices.SortFunc(servers, func(a, b dynamic.Server) int {
-		return strings.Compare(a.URL, b.URL)
-	})
-
-	return &dynamic.InferencePool{
-		EndpointPicker: dynamic.EndpointPicker{
-			Address:     address,
-			FailureMode: string(pool.Spec.EndpointPickerRef.FailureMode),
-		},
-		Servers: servers,
-	}, nil
-}
-
-// endpointPickerAddress resolves the endpoint picker reference to the cluster IP and port of its Service.
-func (p *Provider) endpointPickerAddress(namespace string, ref *inferencev1.EndpointPickerRef) (string, error) {
-	if ref.Group != nil && *ref.Group != "" && *ref.Group != groupCore {
-		return "", fmt.Errorf("unsupported endpointPickerRef group %q", *ref.Group)
-	}
-
-	if ref.Kind != "" && ref.Kind != kindService {
-		return "", fmt.Errorf("unsupported endpointPickerRef kind %q", ref.Kind)
-	}
-
-	if ref.Port == nil {
-		return "", errors.New("endpointPickerRef port is required")
-	}
-
-	service, err := p.k8sClient.GetService(namespace, string(ref.Name))
-	if err != nil {
-		return "", fmt.Errorf("getting endpoint picker service %s/%s: %w", namespace, ref.Name, err)
-	}
-
-	if service.Spec.ClusterIP == "" || service.Spec.ClusterIP == corev1.ClusterIPNone {
-		return "", fmt.Errorf("endpoint picker service %s/%s has no cluster IP", namespace, ref.Name)
-	}
-
-	return net.JoinHostPort(service.Spec.ClusterIP, strconv.Itoa(int(ref.Port.Number))), nil
+	return service, []metav1.Condition{accepted, resolvedRefs}
 }

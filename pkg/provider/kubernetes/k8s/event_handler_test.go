@@ -4,8 +4,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	netv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_detectChanges(t *testing.T) {
@@ -287,6 +289,139 @@ func Test_detectChanges(t *testing.T) {
 				Ports: []discoveryv1.EndpointPort{{
 					Port: new(int32(8080)),
 				}},
+			},
+			want: true,
+		},
+		{
+			name: "With pod annotation and probe time changes",
+			oldObj: &corev1.Pod{
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			newObj: &corev1.Pod{
+				ResourceVersion: "2",
+				Annotations:     map[string]string{"foo": "bar"},
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastProbeTime: metav1.Now()}},
+				},
+			},
+		},
+		{
+			name: "With different pod labels",
+			oldObj: &corev1.Pod{
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			newObj: &corev1.Pod{
+				ResourceVersion: "2",
+				Labels:          map[string]string{"app": "other"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "With different pod IPs",
+			oldObj: &corev1.Pod{
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			newObj: &corev1.Pod{
+				ResourceVersion: "2",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.2",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "With different pod phases",
+			oldObj: &corev1.Pod{
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			newObj: &corev1.Pod{
+				ResourceVersion: "2",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodFailed,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "With different pod readiness",
+			oldObj: &corev1.Pod{
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			newObj: &corev1.Pod{
+				ResourceVersion: "2",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "With terminating pod",
+			oldObj: &corev1.Pod{
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			newObj: &corev1.Pod{
+				ResourceVersion:   "2",
+				DeletionTimestamp: new(metav1.Now()),
+				Labels:            map[string]string{"app": "vllm"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.10.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
 			},
 			want: true,
 		},

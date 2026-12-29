@@ -65,6 +65,7 @@ func (p *Provider) loadIngressRouteConfiguration(ctx context.Context, client *Cl
 			disableClusterScopeResources: p.DisableClusterScopeResources,
 			crossProviderNamespaces:      p.CrossProviderNamespaces,
 			nameBuilder:                  p.nameBuilder,
+			inferenceExtensionTimeout:    p.InferenceExtensionTimeout,
 		}
 
 		parentRouterNames, parentSources, err := p.resolveParentRouterNames(client, ingressRoute)
@@ -318,6 +319,7 @@ type configBuilder struct {
 	disableClusterScopeResources bool
 	crossProviderNamespaces      *[]string
 	nameBuilder                  nameBuilder
+	inferenceExtensionTimeout    ptypes.Duration
 }
 
 // buildTraefikService creates the configuration for the traefik service defined in tService,
@@ -795,6 +797,10 @@ func (c configBuilder) nameAndService(ctx context.Context, parentNamespace strin
 		return "", nil, fmt.Errorf("service %q reference is not allowed: namespace %q is not in crossProviderNamespaces", service.Name, parentNamespace)
 	}
 
+	if service.EndpointPickerServersTransport != "" && service.Kind != "InferencePool" {
+		return "", nil, fmt.Errorf("endpointPickerServersTransport can only be used with an InferencePool, not with service %s", service.Name)
+	}
+
 	switch service.Kind {
 	case "", "Service":
 		serversLB, err := c.buildServersLB(ctx, service)
@@ -811,9 +817,72 @@ func (c configBuilder) nameAndService(ctx context.Context, parentNamespace strin
 	case "TraefikService":
 		return c.fullServiceName(svcCtx, service, intstr.FromInt(0)), nil, nil
 
+	case "InferencePool":
+		poolService, err := c.buildInferencePoolService(ctx, service)
+		if err != nil {
+			return "", nil, err
+		}
+
+		if c.nameBuilder.safe {
+			return serviceKey, poolService, nil
+		}
+
+		// The suffix keeps the pool apart from a TraefikService with the same name,
+		// and from the ports of a Service with the same name, which cannot have uppercase letters in their names.
+		return c.fullServiceName(svcCtx, service, intstr.FromString("InferencePool")), poolService, nil
+
 	default:
 		return "", nil, fmt.Errorf("unsupported service kind %s", service.Kind)
 	}
+}
+
+// buildInferencePoolService creates the configuration for the InferencePool that svc references.
+func (c configBuilder) buildInferencePoolService(ctx context.Context, svc traefikv1alpha1.LoadBalancerSpec) (*dynamic.Service, error) {
+	pool, err := c.client.GetInferencePool(svc.Namespace, svc.Name)
+	if err != nil {
+		return nil, fmt.Errorf("getting InferencePool: %w", err)
+	}
+
+	service, err := k8s.BuildInferencePoolService(inferencePoolClient{Client: c.client}, pool, c.inferenceExtensionTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("building InferencePool %s/%s: %w", svc.Namespace, svc.Name, err)
+	}
+
+	service.InferencePool.ServersTransport, err = c.makeServersTransportKey(svc.Namespace, svc.ServersTransport)
+	if err != nil {
+		return nil, err
+	}
+
+	service.InferencePool.EndpointPicker.ServersTransport, err = c.makeServersTransportKey(svc.Namespace, svc.EndpointPickerServersTransport)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(svc.Middlewares) > 0 {
+		service.Middlewares, err = makeMiddlewareKeys(ctx, svc.Namespace, svc.Middlewares, c.crossProviderNamespaces, c.allowCrossNamespace, c.nameBuilder)
+		if err != nil {
+			return nil, fmt.Errorf("could not create middleware keys: %w", err)
+		}
+	}
+
+	return service, nil
+}
+
+// inferencePoolClient adapts Client to the needs of k8s.BuildInferencePoolService.
+type inferencePoolClient struct {
+	*Client
+}
+
+func (c inferencePoolClient) GetService(namespace, name string) (*corev1.Service, error) {
+	service, exists, err := c.Client.GetService(namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("kubernetes service not found: %s/%s", namespace, name)
+	}
+
+	return service, nil
 }
 
 func (c configBuilder) buildHRW(ctx context.Context, tService *traefikv1alpha1.TraefikService, id string, conf map[string]*dynamic.Service) error {

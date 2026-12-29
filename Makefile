@@ -119,6 +119,7 @@ test-gateway-api-conformance-merged: build-image-dirty
 .PHONY: test-gateway-api-inference-conformance
 #? test-gateway-api-inference-conformance: Run the Gateway API Inference Extension conformance tests
 test-gateway-api-inference-conformance: build-image-dirty
+	# In case of a new Minor/Major version, the traefikVersion needs to be updated.
 	GOOS=$(GOOS) GOARCH=$(GOARCH) go test ./integration -v -tags gatewayAPIInferenceConformance -test.run GatewayAPIInferenceConformanceSuite -traefikVersion="v3.8" $(TESTFLAGS)
 
 .PHONY: test-knative-conformance

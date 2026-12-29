@@ -25,7 +25,6 @@ import (
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/job"
 	"github.com/traefik/traefik/v3/pkg/observability/logs"
-	traefikclientset "github.com/traefik/traefik/v3/pkg/provider/kubernetes/crd/generated/clientset/versioned"
 	traefikv1alpha1 "github.com/traefik/traefik/v3/pkg/provider/kubernetes/crd/traefikio/v1alpha1"
 	"github.com/traefik/traefik/v3/pkg/provider/kubernetes/gateway"
 	"github.com/traefik/traefik/v3/pkg/provider/kubernetes/k8s"
@@ -36,7 +35,6 @@ import (
 	apiextensionv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	kclientset "k8s.io/client-go/kubernetes"
 )
 
 const (
@@ -78,13 +76,20 @@ type Provider struct {
 	NativeLBByDefault            bool                `description:"Defines whether to use Native Kubernetes load-balancing mode by default." json:"nativeLBByDefault,omitempty" toml:"nativeLBByDefault,omitempty" yaml:"nativeLBByDefault,omitempty" export:"true"`
 	DisableClusterScopeResources bool                `description:"Disables the lookup of cluster scope resources (incompatible with IngressClasses and NodePortLB enabled services)." json:"disableClusterScopeResources,omitempty" toml:"disableClusterScopeResources,omitempty" yaml:"disableClusterScopeResources,omitempty" export:"true"`
 	// SafeNaming enables collision-safe naming for generated routers, middlewares and services.
-	SafeNaming *bool `description:"Enable collision-safe naming for the Kubernetes CRD provider." json:"safeNaming,omitempty" toml:"safeNaming,omitempty" yaml:"safeNaming,omitempty" export:"true"`
+	SafeNaming                *bool           `description:"Enable collision-safe naming for the Kubernetes CRD provider." json:"safeNaming,omitempty" toml:"safeNaming,omitempty" yaml:"safeNaming,omitempty" export:"true"`
+	InferenceExtension        bool            `description:"Toggles Gateway API Inference Extension support (InferencePool services). Requires the InferencePool CRD." json:"inferenceExtension,omitempty" toml:"inferenceExtension,omitempty" yaml:"inferenceExtension,omitempty" export:"true"`
+	InferenceExtensionTimeout ptypes.Duration `description:"Maximum duration to wait for the endpoint picker of an InferencePool to pick a server. If zero, no timeout exists." json:"inferenceExtensionTimeout,omitempty" toml:"inferenceExtensionTimeout,omitempty" yaml:"inferenceExtensionTimeout,omitempty" export:"true"`
 
 	routerTransform k8s.RouterTransform
 
 	// nameBuilder builds the names of the routers, services, middlewares, and other objects generated
 	// by this Provider. It is initialized once according to whether SafeNaming is enabled.
 	nameBuilder nameBuilder
+}
+
+// SetDefaults sets the default values.
+func (p *Provider) SetDefaults() {
+	p.InferenceExtensionTimeout = dynamic.DefaultEndpointPickerTimeout
 }
 
 // Init the provider.
@@ -348,6 +353,7 @@ func (p *Provider) BuildConfiguration(ctx context.Context, client *Client) *dyna
 		allowEmptyServices:        p.AllowEmptyServices,
 		crossProviderNamespaces:   p.CrossProviderNamespaces,
 		nameBuilder:               p.nameBuilder,
+		inferenceExtensionTimeout: p.InferenceExtensionTimeout,
 	}
 
 	for _, service := range client.GetTraefikServices() {
@@ -648,27 +654,24 @@ func (p *Provider) newK8sClient(ctx context.Context) (*Client, error) {
 		withEndpoint = fmt.Sprintf(" with endpoint %s", p.Endpoint)
 	}
 
-	var (
-		csKube kclientset.Interface
-		csCrd  traefikclientset.Interface
-	)
+	var cs *clientsets
 	switch {
 	case os.Getenv("KUBERNETES_SERVICE_HOST") != "" && os.Getenv("KUBERNETES_SERVICE_PORT") != "":
 		log.Ctx(ctx).Info().Msgf("Creating in-cluster Provider client%s", withEndpoint)
-		csKube, csCrd, err = newInClusterClientsets(p.Endpoint)
+		cs, err = newInClusterClientsets(p.Endpoint, p.InferenceExtension)
 	case os.Getenv("KUBECONFIG") != "":
 		log.Ctx(ctx).Info().Msgf("Creating cluster-external Provider client from KUBECONFIG %s", os.Getenv("KUBECONFIG"))
-		csKube, csCrd, err = newExternalClusterClientsetsFromFile(os.Getenv("KUBECONFIG"))
+		cs, err = newExternalClusterClientsetsFromFile(os.Getenv("KUBECONFIG"), p.InferenceExtension)
 	default:
 		log.Ctx(ctx).Info().Msgf("Creating cluster-external Provider client%s", withEndpoint)
-		csKube, csCrd, err = newExternalClusterClientsets(p.Endpoint, p.CertAuthFilePath, p.Token)
+		cs, err = newExternalClusterClientsets(p.Endpoint, p.CertAuthFilePath, p.Token, p.InferenceExtension)
 	}
 
 	if err != nil {
 		return nil, err
 	}
 
-	return NewClient(p, csKube, csCrd), nil
+	return NewClient(p, cs.kube, cs.crd).WithInference(cs.inference), nil
 }
 
 func (p *Provider) createErrorPageMiddleware(ctx context.Context, client *Client, namespace, serviceKey string, errorPage *traefikv1alpha1.ErrorPage) (*dynamic.ErrorPage, *dynamic.Service, error) {
@@ -683,6 +686,7 @@ func (p *Provider) createErrorPageMiddleware(ctx context.Context, client *Client
 		allowEmptyServices:        p.AllowEmptyServices,
 		crossProviderNamespaces:   p.CrossProviderNamespaces,
 		nameBuilder:               p.nameBuilder,
+		inferenceExtensionTimeout: p.InferenceExtensionTimeout,
 	}
 
 	serviceName, service, err := cb.nameAndService(ctx, namespace, errorPage.Service.LoadBalancerSpec, serviceKey)
@@ -724,6 +728,7 @@ func (p *Provider) createTapMiddleware(ctx context.Context, client *Client, midd
 		allowEmptyServices:        p.AllowEmptyServices,
 		crossProviderNamespaces:   p.CrossProviderNamespaces,
 		nameBuilder:               p.nameBuilder,
+		inferenceExtensionTimeout: p.InferenceExtensionTimeout,
 	}
 
 	if tap.Request != nil {

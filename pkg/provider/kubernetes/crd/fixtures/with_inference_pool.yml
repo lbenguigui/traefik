@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-epp
+  namespace: default
+spec:
+  clusterIP: 10.96.0.42
+  ports:
+    - name: grpc
+      port: 9002
+
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: direct
+  namespace: default
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: Host(`direct.localhost`)
+      kind: Rule
+      services:
+        - name: vllm-pool
+          kind: InferencePool
+          serversTransport: my-transport
+          endpointPickerServersTransport: epp-transport
+          middlewares:
+            - name: my-middleware
+
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: overflow
+  namespace: default
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: Host(`overflow.localhost`)
+      kind: Rule
+      services:
+        - name: vllm-pool
+          kind: TraefikService
+
+---
+# Same name as the InferencePool, to check that the generated service names do not collide.
+apiVersion: traefik.io/v1alpha1
+kind: TraefikService
+metadata:
+  name: vllm-pool
+  namespace: default
+spec:
+  failover:
+    service:
+      name: vllm-pool
+      kind: InferencePool
+    fallback:
+      name: vllm-pool-b
+      kind: InferencePool
+    errors:
+      status:
+        - "429"
+        - "503"

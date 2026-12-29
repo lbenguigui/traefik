@@ -2,6 +2,7 @@ package retry
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -74,6 +75,14 @@ func WrapHandler(next http.Handler) http.Handler {
 
 		next.ServeHTTP(rw, req)
 	})
+}
+
+// ReplayBody gives the retry middleware the body to send with the next attempt.
+// It is needed by the handlers that read the request body before the request reaches the proxy.
+func ReplayBody(ctx context.Context, body []byte) {
+	if retryResponseWriter, _ := ctx.Value(retryResponseWriterContextKey{}).(*responseWriter); retryResponseWriter != nil {
+		retryResponseWriter.replayBody.Store(&body)
+	}
 }
 
 // retry is a middleware that retries requests.
@@ -233,6 +242,10 @@ func (r *retry) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			return nil
 		}
 
+		if body := retryResponseWriter.replayBody.Load(); body != nil {
+			req.Body = io.NopCloser(bytes.NewReader(*body))
+		}
+
 		attempts++
 
 		return fmt.Errorf("attempt %d failed", attempts-1)
@@ -299,6 +312,10 @@ type responseWriter struct {
 	hijacked       bool
 	written        bool
 	shouldNotWrite bool
+
+	// replayBody is the request body consumed by the attempt, nil when no handler read it.
+	// It is atomic because a mirrored request shares the context of the attempt.
+	replayBody atomic.Pointer[[]byte]
 }
 
 func (r *responseWriter) Header() http.Header {

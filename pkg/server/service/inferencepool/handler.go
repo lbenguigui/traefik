@@ -9,50 +9,76 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/middlewares/capture"
+	"github.com/traefik/traefik/v3/pkg/middlewares/retry"
+	"github.com/traefik/traefik/v3/pkg/proxy/httputil"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 )
 
 const (
-	// destinationEndpointKey carries the picked endpoints, in a header and in the envoy.lb dynamic metadata.
-	destinationEndpointKey = "x-gateway-destination-endpoint"
+	// destinationEndpointHeader and destinationEndpointKey carry the picked endpoints,
+	// in the request headers and in the envoy.lb dynamic metadata.
+	destinationEndpointHeader = "X-Gateway-Destination-Endpoint"
+	destinationEndpointKey    = "x-gateway-destination-endpoint"
 	// destinationEndpointServedKey reports to the picker the endpoint that served the request.
 	destinationEndpointServedKey = "x-gateway-destination-endpoint-served"
 	lbMetadataNamespace          = "envoy.lb"
 
-	// maxRequestBodySize matches the limit of the reference endpoint pickers.
-	maxRequestBodySize = 10 << 20
 	// maxChunkSize keeps each ext_proc message under the default gRPC message size limit.
 	maxChunkSize = 64 << 10
+
+	// maxReconnectDelay bounds the wait between two connection attempts to a picker.
+	// While it lasts the requests fail, even if the picker is back, and the gRPC default is 2 minutes.
+	maxReconnectDelay = 2 * time.Second
+	// connectTimeout must be set along with the reconnection delays, otherwise they also bound each attempt.
+	connectTimeout = 5 * time.Second
 )
+
+var errPickerTimeout = errors.New("the endpoint picker did not answer within its timeout")
 
 var (
 	connsMu sync.Mutex
 	// conns is shared across configuration reloads, which rebuild the handlers but not the pickers.
-	conns = map[string]*grpc.ClientConn{}
+	conns = map[connKey]*grpc.ClientConn{}
 )
+
+// UnverifiedTLSConfig accepts any picker certificate, as endpoint pickers serve a self-signed certificate by default.
+var UnverifiedTLSConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // The picker certificate is self-signed.
+
+// connKey identifies the connection to a picker.
+type connKey struct {
+	address string
+	// tlsConfig is compared by address: the transport manager keeps the same one until its settings change.
+	tlsConfig *tls.Config
+}
 
 // Handler sends each request to the endpoint picker of an inference pool, then forwards it to the picked server.
 type Handler struct {
 	client   extprocv3.ExternalProcessorClient
 	failOpen bool
+	timeout  time.Duration
 	servers  map[string]http.Handler
 	fallback http.Handler
 }
 
 // New creates a Handler for the given picker and pool servers, keyed by host:port.
+// A nil tlsConfig verifies the picker certificate with the system certificate authorities.
 // The fallback handler serves the requests when the picker fails in FailOpen mode.
-func New(ctx context.Context, picker dynamic.EndpointPicker, servers map[string]http.Handler, fallback http.Handler) (*Handler, error) {
+func New(ctx context.Context, picker dynamic.EndpointPicker, tlsConfig *tls.Config, servers map[string]http.Handler, fallback http.Handler) (*Handler, error) {
 	if picker.Address == "" {
 		return nil, errors.New("endpoint picker address is required")
 	}
@@ -63,7 +89,7 @@ func New(ctx context.Context, picker dynamic.EndpointPicker, servers map[string]
 		return nil, fmt.Errorf("unsupported endpoint picker failure mode %q", picker.FailureMode)
 	}
 
-	conn, err := getConn(picker.Address)
+	conn, err := getConn(connKey{address: picker.Address, tlsConfig: tlsConfig})
 	if err != nil {
 		return nil, fmt.Errorf("creating endpoint picker client: %w", err)
 	}
@@ -73,53 +99,55 @@ func New(ctx context.Context, picker dynamic.EndpointPicker, servers map[string]
 	return &Handler{
 		client:   extprocv3.NewExternalProcessorClient(conn),
 		failOpen: picker.FailureMode == dynamic.EndpointPickerFailOpen,
+		timeout:  time.Duration(picker.Timeout),
 		servers:  servers,
 		fallback: fallback,
 	}, nil
 }
 
-func getConn(address string) (*grpc.ClientConn, error) {
+func getConn(key connKey) (*grpc.ClientConn, error) {
 	connsMu.Lock()
 	defer connsMu.Unlock()
 
-	if conn, ok := conns[address]; ok {
+	if conn, ok := conns[key]; ok {
 		return conn, nil
 	}
 
-	// Endpoint pickers serve TLS with a self-signed certificate by default.
-	creds := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true}) //nolint:gosec // The picker certificate is self-signed.
-	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(creds))
+	backoffConfig := backoff.DefaultConfig
+	backoffConfig.BaseDelay = 100 * time.Millisecond
+	backoffConfig.MaxDelay = maxReconnectDelay
+
+	conn, err := grpc.NewClient(key.address,
+		grpc.WithTransportCredentials(credentials.NewTLS(key.tlsConfig)),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoffConfig, MinConnectTimeout: connectTimeout}),
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	conns[address] = conn
+	conns[key] = conn
 	return conn, nil
 }
 
 func (h *Handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	logger := log.Ctx(req.Context())
 
-	body, err := io.ReadAll(io.LimitReader(req.Body, maxRequestBodySize+1))
+	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		http.Error(rw, "reading request body", http.StatusBadRequest)
 		return
 	}
-	if len(body) > maxRequestBodySize {
-		http.Error(rw, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-		return
-	}
+
+	// The body is now consumed, and a retry must be able to send it again.
+	retry.ReplayBody(req.Context(), body)
+
+	// Only the picker chooses the endpoint.
+	req.Header.Del(destinationEndpointHeader)
 
 	ctx, cancel := context.WithCancel(req.Context())
 	defer cancel()
 
-	stream, err := h.client.Process(ctx)
-	if err != nil {
-		h.pickerFailed(rw, req, body, err)
-		return
-	}
-
-	decision, err := pick(stream, req, body)
+	stream, decision, err := h.pick(ctx, cancel, req, body)
 	if err != nil {
 		h.pickerFailed(rw, req, body, err)
 		return
@@ -130,39 +158,109 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	endpoint, server := h.resolve(decision.endpoints)
-	if server == nil {
+	endpoints := h.poolEndpoints(decision.endpoints)
+	if len(endpoints) == 0 {
 		logger.Error().Strs("endpoints", decision.endpoints).Msg("The endpoint picker picked no server of the inference pool")
 		http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 
-	setBody(req, decision.body)
+	logger.Info().Strs("endpoints", decision.endpoints).Str("server", endpoints[0]).Msg("Forwarding the request to the server picked by the endpoint picker")
 
-	prw := newResponseWriter(rw, stream, endpoint)
+	// The access logs hold the header map of the request, so it is changed in place.
+	clear(req.Header)
+	maps.Copy(req.Header, decision.header)
+
+	prw := newResponseWriter(ctx, cancel, rw, req.Method, stream)
 	// On a panic (an aborted upstream), stop writing to rw before the server reclaims it.
 	defer func() {
 		cancel()
 		prw.wait()
 	}()
 
-	server.ServeHTTP(prw, req)
+	h.serve(prw, req, endpoints, decision.body)
 	prw.finish()
 }
 
-// resolve returns the first picked endpoint that belongs to the pool.
-func (h *Handler) resolve(endpoints []string) (string, http.Handler) {
-	for _, endpoint := range endpoints {
-		if server, ok := h.servers[endpoint]; ok {
-			return endpoint, server
+// serve forwards the request to the first endpoint, then to the next ones in order while they cannot be reached.
+func (h *Handler) serve(prw *responseWriter, req *http.Request, endpoints []string, body []byte) {
+	// The access logs read the size of the server response before the picker has echoed it,
+	// so it is captured here and not where the response is written to the client. Wrap never fails.
+	next, _ := capture.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		prw.served, endpoints = endpoints[0], endpoints[1:]
+
+		setBody(req, body)
+		h.servers[prw.served].ServeHTTP(rw, req)
+	}))
+
+	if len(endpoints) == 1 {
+		next.ServeHTTP(prw, req)
+		return
+	}
+
+	// Without status codes, the retry only happens when nothing was sent to the endpoint.
+	handler, err := retry.New(req.Context(), next, dynamic.Retry{Attempts: len(endpoints)}, retry.Listeners{}, "inference-pool")
+	if err != nil {
+		log.Ctx(req.Context()).Error().Err(err).Msg("Unable to try the other picked endpoints")
+		next.ServeHTTP(prw, req)
+		return
+	}
+
+	handler.ServeHTTP(prw, req)
+
+	// The retry drops the answer of an endpoint that was not reached, and makes no other attempt once the request is over.
+	if err := req.Context().Err(); err != nil && !prw.wroteHeader && !prw.hijacked {
+		httputil.ErrorHandler(prw, req, err)
+	}
+}
+
+// pick opens the stream to the picker and runs the request phase, within the picker timeout.
+func (h *Handler) pick(ctx context.Context, cancel context.CancelFunc, req *http.Request, body []byte) (extprocv3.ExternalProcessor_ProcessClient, *decision, error) {
+	var timer *time.Timer
+	if h.timeout > 0 {
+		// The stream lives until the end of the response, so a context deadline would also bound the response.
+		timer = time.AfterFunc(h.timeout, cancel)
+	}
+
+	var d *decision
+	stream, err := h.client.Process(ctx)
+	if err == nil {
+		d, err = runRequestPhase(stream, req, body)
+	}
+
+	// Once the timer has fired the stream is canceled, even if the picker answered in the meantime.
+	if timer != nil && !timer.Stop() {
+		return nil, nil, errPickerTimeout
+	}
+
+	return stream, d, err
+}
+
+// poolEndpoints returns the picked endpoints that belong to the pool, in order.
+func (h *Handler) poolEndpoints(picked []string) []string {
+	var endpoints []string
+	for _, endpoint := range picked {
+		if _, ok := h.servers[endpoint]; ok {
+			endpoints = append(endpoints, endpoint)
 		}
 	}
 
-	return "", nil
+	return endpoints
 }
 
 func (h *Handler) pickerFailed(rw http.ResponseWriter, req *http.Request, body []byte, err error) {
 	logger := log.Ctx(req.Context())
+
+	// Like the proxy, do not take a client that gave up or a request that timed out for a failure.
+	ctxErr := req.Context().Err()
+	// gRPC can report that the deadline is exceeded slightly before the context does.
+	if deadline, ok := req.Context().Deadline(); ok && ctxErr == nil && !time.Now().Before(deadline) {
+		ctxErr = context.DeadlineExceeded
+	}
+	if ctxErr != nil {
+		httputil.ErrorHandler(rw, req, ctxErr)
+		return
+	}
 
 	if !h.failOpen {
 		logger.Error().Err(err).Msg("Endpoint picker failed")
@@ -178,13 +276,15 @@ func (h *Handler) pickerFailed(rw http.ResponseWriter, req *http.Request, body [
 // decision is the outcome of the request phase of the endpoint picker protocol.
 type decision struct {
 	endpoints []string
+	header    http.Header
 	body      []byte
 	immediate *extprocv3.ImmediateResponse
 }
 
-// pick runs the request phase: it sends the request headers and body to the picker,
-// applies its mutations to the request, and returns the picked endpoints.
-func pick(stream extprocv3.ExternalProcessor_ProcessClient, req *http.Request, body []byte) (*decision, error) {
+// runRequestPhase sends the request headers and body to the picker,
+// and returns the picked endpoints with the headers and body to send to them.
+// It leaves the request unchanged, because the fallback serves it as it came when the picker fails.
+func runRequestPhase(stream extprocv3.ExternalProcessor_ProcessClient, req *http.Request, body []byte) (*decision, error) {
 	err := stream.Send(&extprocv3.ProcessingRequest{
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
@@ -201,13 +301,18 @@ func pick(stream extprocv3.ExternalProcessor_ProcessClient, req *http.Request, b
 		return nil, fmt.Errorf("sending request headers: %w", err)
 	}
 
-	if len(body) > 0 {
-		if err := sendBody(stream, body, true, requestBodyMessage); err != nil {
-			return nil, fmt.Errorf("sending request body: %w", err)
-		}
-	}
+	// The picker can answer before it has received the whole body, and stop reading until its answer is received.
+	bodySent := make(chan struct{})
+	go func() {
+		defer close(bodySent)
 
-	d := &decision{body: body}
+		if len(body) > 0 {
+			// When the stream breaks, Recv returns the outcome.
+			_ = sendBody(stream, body, true, requestBodyMessage)
+		}
+	}()
+
+	d := &decision{header: req.Header.Clone(), body: body}
 	headersDone, bodyDone := false, len(body) == 0
 	var mutatedBody []byte
 	bodyMutated := false
@@ -224,13 +329,13 @@ func pick(stream extprocv3.ExternalProcessor_ProcessClient, req *http.Request, b
 			return d, nil
 
 		case *extprocv3.ProcessingResponse_RequestHeaders:
-			applyHeaderMutation(req.Header, r.RequestHeaders.GetResponse().GetHeaderMutation())
-			d.endpoints = pickedEndpoints(req.Header, resp)
+			applyHeaderMutation(d.header, r.RequestHeaders.GetResponse().GetHeaderMutation())
+			d.endpoints = pickedEndpoints(d.header, resp)
 			headersDone = true
 
 		case *extprocv3.ProcessingResponse_RequestBody:
 			common := r.RequestBody.GetResponse()
-			applyHeaderMutation(req.Header, common.GetHeaderMutation())
+			applyHeaderMutation(d.header, common.GetHeaderMutation())
 
 			switch m := common.GetBodyMutation().GetMutation().(type) {
 			case *extprocv3.BodyMutation_StreamedResponse:
@@ -250,6 +355,9 @@ func pick(stream extprocv3.ExternalProcessor_ProcessClient, req *http.Request, b
 		}
 	}
 
+	// The response phase also sends messages, and a stream does not support concurrent calls to Send.
+	<-bodySent
+
 	if bodyMutated {
 		d.body = mutatedBody
 	}
@@ -263,7 +371,7 @@ func pick(stream extprocv3.ExternalProcessor_ProcessClient, req *http.Request, b
 
 // pickedEndpoints reads the endpoints from the destination header, or else from the envoy.lb dynamic metadata.
 func pickedEndpoints(header http.Header, resp *extprocv3.ProcessingResponse) []string {
-	value := header.Get(destinationEndpointKey)
+	value := header.Get(destinationEndpointHeader)
 	if value == "" {
 		value = resp.GetDynamicMetadata().GetFields()[lbMetadataNamespace].GetStructValue().GetFields()[destinationEndpointKey].GetStringValue()
 	}
@@ -326,7 +434,7 @@ func applyHeaderMutation(header http.Header, mutation *extprocv3.HeaderMutation)
 		// Like Envoy for ext_proc mutations, a header is overwritten unless the picker asks otherwise:
 		// pickers echo the response headers without an append action, which would otherwise duplicate them.
 		switch {
-		case option.GetAppend().GetValue(): //nolint:staticcheck // Pickers still use the deprecated append field.
+		case option.GetAppend().GetValue(): // Pickers still use the deprecated append field.
 			header.Add(name, value)
 		case option.GetAppendAction() == corev3.HeaderValueOption_ADD_IF_ABSENT:
 			if header.Get(name) == "" {
@@ -395,8 +503,12 @@ func writeImmediateResponse(rw http.ResponseWriter, resp *extprocv3.ImmediateRes
 	applyHeaderMutation(rw.Header(), resp.GetHeaders())
 
 	code := int(resp.GetStatus().GetCode())
-	if code == 0 {
+	switch {
+	case code == 0:
 		code = http.StatusOK
+	case code < 200 || code > 599:
+		// WriteHeader panics on an invalid code, and does not end the response on an informational one.
+		code = http.StatusInternalServerError
 	}
 
 	rw.WriteHeader(code)

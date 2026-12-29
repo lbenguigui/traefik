@@ -98,7 +98,7 @@ func (r *StatusReport) Flush(ctx context.Context, client *Client) {
 		}
 	}
 
-	client.UpdateInferencePoolStatuses(ctx, r.inferencePools)
+	client.UpdateInferencePoolStatuses(ctx, r.inferencePools, r.gatewayListeners)
 }
 
 func (r *StatusReport) RecordGatewayClassStatus(gatewayClassName string, status gatev1.GatewayClassStatus) {

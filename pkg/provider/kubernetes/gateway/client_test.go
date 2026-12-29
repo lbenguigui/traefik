@@ -19,6 +19,7 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -99,9 +100,11 @@ func TestWatchAll_clusterTrustBundleChecksError(t *testing.T) {
 
 func Test_newWatchErrorHandler(t *testing.T) {
 	testCases := []struct {
-		desc        string
-		err         error
-		expectedLog string
+		desc string
+		// expectedType is the type that the informer watches, TCPRoute by default.
+		expectedType any
+		err          error
+		expectedLog  string
 	}{
 		{
 			desc:        "Resource expired",
@@ -128,6 +131,12 @@ func Test_newWatchErrorHandler(t *testing.T) {
 			expectedLog: `"level":"error",` + `"error":"failed to list *v1.TCPRoute: tcproutes.gateway.networking.k8s.io \"\" not found","message":"Cannot list or watch *v1.TCPRoute, the resource is not served: install the Gateway API CRDs v1.7.0 or later"`,
 		},
 		{
+			desc:         "InferencePool not served",
+			expectedType: &inferencev1.InferencePool{},
+			err:          kerror.NewNotFound(inferencev1.Resource("inferencepools"), ""),
+			expectedLog:  `"message":"Cannot list or watch *v1.InferencePool, the resource is not served: install the Gateway API Inference Extension CRDs"`,
+		},
+		{
 			desc:        "Access forbidden",
 			err:         kerror.NewForbidden(gatev1.Resource("tcproutes"), "", errors.New("RBAC denied")),
 			expectedLog: `"level":"error",` + `"error":"tcproutes.gateway.networking.k8s.io is forbidden: RBAC denied","message":"Cannot list or watch *v1.TCPRoute, the access is forbidden: update the Traefik RBAC for the Kubernetes Gateway API provider"`,
@@ -144,7 +153,10 @@ func Test_newWatchErrorHandler(t *testing.T) {
 			t.Parallel()
 
 			var buf bytes.Buffer
-			reflector := cache.NewReflector(&cache.ListWatch{}, &gatev1.TCPRoute{}, cache.NewStore(cache.MetaNamespaceKeyFunc), 0)
+			if test.expectedType == nil {
+				test.expectedType = &gatev1.TCPRoute{}
+			}
+			reflector := cache.NewReflector(&cache.ListWatch{}, test.expectedType, cache.NewStore(cache.MetaNamespaceKeyFunc), 0)
 
 			logger := zerolog.New(&buf)
 			newWatchErrorHandler(&logger)(reflector, test.err)

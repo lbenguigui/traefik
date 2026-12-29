@@ -96,6 +96,7 @@ Your PR will not be reviewed until these are green on the CI.
 * `make generate-crd`
 * `make test-gateway-api-conformance`
 * `make test-gateway-api-conformance-merged`
+* `make test-gateway-api-inference-conformance`
 * `make validate`
 * `make pull-images`
 * `make test`

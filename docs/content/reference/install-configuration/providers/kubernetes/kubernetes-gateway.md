@@ -74,6 +74,8 @@ providers:
 | <a id="opt-providers-providersThrottleDuration" href="#opt-providers-providersThrottleDuration" title="#opt-providers-providersThrottleDuration">`providers.providersThrottleDuration`</a> | Minimum amount of time to wait for, after a configuration reload, before taking into account any new configuration refresh event.<br />If multiple events occur within this time, only the most recent one is taken into account, and all others are discarded.<br />**This option cannot be set per provider, but the throttling algorithm applies to each of them independently.** | 2s      | No       |
 | <a id="opt-providers-kubernetesGateway-endpoint" href="#opt-providers-kubernetesGateway-endpoint" title="#opt-providers-kubernetesGateway-endpoint">`providers.kubernetesGateway.endpoint`</a> | Server endpoint URL.<br />More information [here](#endpoint).                                                                                                                                                                                                                                                                                                                        | ""      | No       |
 | <a id="opt-providers-kubernetesGateway-experimentalChannel" href="#opt-providers-kubernetesGateway-experimentalChannel" title="#opt-providers-kubernetesGateway-experimentalChannel">`providers.kubernetesGateway.experimentalChannel`</a> | Toggles support for the Experimental Channel resources ([Gateway API release channels documentation](https://gateway-api.sigs.k8s.io/docs/concepts/versioning/#release-channels)).                                                                                                                                                   | false   | No       |
+| <a id="opt-providers-kubernetesGateway-inferenceExtension" href="#opt-providers-kubernetesGateway-inferenceExtension" title="#opt-providers-kubernetesGateway-inferenceExtension">`providers.kubernetesGateway.inferenceExtension`</a> | Toggles support for `InferencePool` backends ([Gateway API Inference Extension documentation](https://gateway-api-inference-extension.sigs.k8s.io/)).<br />Requires the `InferencePool` CRD and additional RBAC rights. More information [here](#inferenceextension). | false   | No |
+| <a id="opt-providers-kubernetesGateway-inferenceExtensionTimeout" href="#opt-providers-kubernetesGateway-inferenceExtensionTimeout" title="#opt-providers-kubernetesGateway-inferenceExtensionTimeout">`providers.kubernetesGateway.inferenceExtensionTimeout`</a> | Maximum duration to wait for the endpoint picker of an `InferencePool` to choose a server.<br />It does not limit the duration of the response.<br />If zero, there is no timeout. | 5m      | No |
 | <a id="opt-providers-kubernetesGateway-token" href="#opt-providers-kubernetesGateway-token" title="#opt-providers-kubernetesGateway-token">`providers.kubernetesGateway.token`</a> | Bearer token used for the Kubernetes client configuration. Accepts either the token value directly or a path to a file containing the token.                                                                                                                                                                                                                                         | ""      | No       |
 | <a id="opt-providers-kubernetesGateway-certAuthFilePath" href="#opt-providers-kubernetesGateway-certAuthFilePath" title="#opt-providers-kubernetesGateway-certAuthFilePath">`providers.kubernetesGateway.certAuthFilePath`</a> | Path to the certificate authority file.<br />Used for the Kubernetes client configuration.                                                                                                                                                                                                                                                                                           | ""      | No       |
 | <a id="opt-providers-kubernetesGateway-namespaces" href="#opt-providers-kubernetesGateway-namespaces" title="#opt-providers-kubernetesGateway-namespaces">`providers.kubernetesGateway.namespaces`</a> | Array of namespaces to watch.<br />If left empty, watch all namespaces.                                                                                                                                                                                                                                                                                                              | []      | No       |
@@ -133,6 +135,73 @@ providers:
 ```bash tab="CLI"
 --providers.kubernetesgateway.endpoint=http://localhost:8080
 ```
+
+### `inferenceExtension`
+
+Enables the support for the `InferencePool` resources of the [Gateway API Inference Extension](https://gateway-api-inference-extension.sigs.k8s.io/).
+
+!!! warning "Missing `InferencePool` CRD or RBAC"
+
+    When this option is enabled without the `InferencePool` CRD (`inference.networking.k8s.io/v1`), or without the right to list the `InferencePool` and `Pod` resources,
+    the Kubernetes Gateway provider serves none of its resources, not only the ones using an `InferencePool`.
+    The provider logs an error and retries until the CRD and the rights are there. Other providers are unaffected.
+
+!!! warning "Request body size"
+
+    Traefik reads the whole request body in memory before it contacts the endpoint picker, without any size limit.
+    To limit it, use the [Buffering](../../../routing-configuration/http/middlewares/buffering.md) middleware with `maxRequestBodyBytes`,
+    and set `disableResponseBuffer` to `true` to keep the streaming of the responses.
+
+The default [RBAC](../../../dynamic-configuration/kubernetes-gateway-rbac.yml) does not include the rights that this option needs.
+Add the following rules to it:
+
+```yaml
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - inference.networking.k8s.io
+    resources:
+      - inferencepools
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - inference.networking.k8s.io
+    resources:
+      - inferencepools/status
+    verbs:
+      - update
+```
+
+#### Certificate of the endpoint picker
+
+Traefik connects to the endpoint picker with TLS. By default, it does not verify its certificate, as endpoint pickers usually serve a self-signed one.
+To verify it, target the Service of the endpoint picker with a [BackendTLSPolicy](https://gateway-api.sigs.k8s.io/reference/api-types/policy/backendtlspolicy/), in the namespace of the `InferencePool`:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: my-epp
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: my-epp
+  validation:
+    hostname: my-epp.default.svc
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: my-epp-ca # The certificate authority is in the ca.crt key.
+```
+
+The connections to the model servers are not affected.
 
 ## Routing Configuration
 

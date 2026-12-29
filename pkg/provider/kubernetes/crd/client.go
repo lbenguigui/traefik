@@ -22,11 +22,15 @@ import (
 	kerror "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/wait"
 	kinformers "k8s.io/client-go/informers"
 	kclientset "k8s.io/client-go/kubernetes"
 	kscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
+	inferenceclientset "sigs.k8s.io/gateway-api-inference-extension/client-go/clientset/versioned"
+	inferenceinformers "sigs.k8s.io/gateway-api-inference-extension/client-go/informers/externalversions"
 )
 
 const resyncPeriod = 10 * time.Minute
@@ -35,13 +39,16 @@ const resyncPeriod = 10 * time.Minute
 type Client struct {
 	csCrd  traefikclientset.Interface
 	csKube kclientset.Interface
+	// csInference is nil when the Gateway API Inference Extension support is disabled.
+	csInference inferenceclientset.Interface
 
 	clusterScopeFactory         kinformers.SharedInformerFactory
 	disableClusterScopeInformer bool
 
-	factoriesCrd    map[string]traefikinformers.SharedInformerFactory
-	factoriesKube   map[string]kinformers.SharedInformerFactory
-	factoriesSecret map[string]kinformers.SharedInformerFactory
+	factoriesCrd       map[string]traefikinformers.SharedInformerFactory
+	factoriesKube      map[string]kinformers.SharedInformerFactory
+	factoriesSecret    map[string]kinformers.SharedInformerFactory
+	factoriesInference map[string]inferenceinformers.SharedInformerFactory
 
 	labelSelector string
 
@@ -57,9 +64,16 @@ func NewClient(provider *Provider, csKube kclientset.Interface, csCrd traefikcli
 		factoriesCrd:                make(map[string]traefikinformers.SharedInformerFactory),
 		factoriesKube:               make(map[string]kinformers.SharedInformerFactory),
 		factoriesSecret:             make(map[string]kinformers.SharedInformerFactory),
+		factoriesInference:          make(map[string]inferenceinformers.SharedInformerFactory),
 		labelSelector:               provider.LabelSelector,
 		disableClusterScopeInformer: provider.DisableClusterScopeResources,
 	}
+}
+
+// WithInference enables watching the Gateway API Inference Extension resources, with the given clientset.
+func (c *Client) WithInference(csInference inferenceclientset.Interface) *Client {
+	c.csInference = csInference
+	return c
 }
 
 // WatchAll starts namespace-specific controllers for all relevant kinds.
@@ -149,6 +163,25 @@ func (c *Client) WatchAll(namespaces []string, stopCh <-chan struct{}) (<-chan a
 			return nil, err
 		}
 
+		if c.csInference != nil {
+			factoryInference, err := k8s.NewInferencePoolInformerFactory(wait.ContextForChannel(stopCh), c.csInference, c.csKube, ns, resyncPeriod)
+			if err != nil {
+				return nil, err
+			}
+
+			_, err = factoryKube.Core().V1().Pods().Informer().AddEventHandler(eventHandler)
+			if err != nil {
+				return nil, err
+			}
+
+			_, err = factoryInference.Inference().V1().InferencePools().Informer().AddEventHandler(eventHandler)
+			if err != nil {
+				return nil, err
+			}
+
+			c.factoriesInference[ns] = factoryInference
+		}
+
 		c.factoriesCrd[ns] = factoryCrd
 		c.factoriesKube[ns] = factoryKube
 		c.factoriesSecret[ns] = factorySecret
@@ -158,6 +191,9 @@ func (c *Client) WatchAll(namespaces []string, stopCh <-chan struct{}) (<-chan a
 		c.factoriesCrd[ns].Start(stopCh)
 		c.factoriesKube[ns].Start(stopCh)
 		c.factoriesSecret[ns].Start(stopCh)
+		if factory, ok := c.factoriesInference[ns]; ok {
+			factory.Start(stopCh)
+		}
 	}
 
 	for _, ns := range namespaces {
@@ -176,6 +212,14 @@ func (c *Client) WatchAll(namespaces []string, stopCh <-chan struct{}) (<-chan a
 		for t, ok := range c.factoriesSecret[ns].WaitForCacheSync(stopCh) {
 			if !ok {
 				return nil, fmt.Errorf("timed out waiting for controller caches to sync %s in namespace %q", t.String(), ns)
+			}
+		}
+
+		if factory, ok := c.factoriesInference[ns]; ok {
+			for t, ok := range factory.WaitForCacheSync(stopCh) {
+				if !ok {
+					return nil, fmt.Errorf("timed out waiting for controller caches to sync %s in namespace %q", t.String(), ns)
+				}
 			}
 		}
 	}
@@ -407,6 +451,25 @@ func (c *Client) GetNodes() ([]*corev1.Node, bool, error) {
 	return nodes, exist, err
 }
 
+// GetInferencePool returns the InferencePool with the given namespace and name.
+func (c *Client) GetInferencePool(namespace, name string) (*inferencev1.InferencePool, error) {
+	factory, ok := c.factoriesInference[c.lookupNamespace(namespace)]
+	if !ok || !c.isWatchedNamespace(namespace) {
+		return nil, fmt.Errorf("InferencePool %s/%s is not watched: the inference extension support is disabled or the namespace is not watched", namespace, name)
+	}
+
+	return factory.Inference().V1().InferencePools().Lister().InferencePools(namespace).Get(name)
+}
+
+// ListPods returns the pods of the given namespace matching the selector.
+func (c *Client) ListPods(namespace string, selector labels.Selector) ([]*corev1.Pod, error) {
+	if !c.isWatchedNamespace(namespace) {
+		return nil, fmt.Errorf("failed to list pods, namespace %s is not watched", namespace)
+	}
+
+	return c.factoriesKube[c.lookupNamespace(namespace)].Core().V1().Pods().Lister().Pods(namespace).List(selector)
+}
+
 // lookupNamespace returns the lookup namespace key for the given namespace.
 // When listening on all namespaces, it returns the client-go identifier ("")
 // for all-namespaces. Otherwise, it returns the given namespace.
@@ -430,7 +493,15 @@ func (c *Client) isWatchedNamespace(ns string) bool {
 	return slices.Contains(c.watchedNamespaces, ns)
 }
 
-func createClientsetsFromConfig(c *rest.Config) (kclientset.Interface, traefikclientset.Interface, error) {
+// clientsets holds the clientsets the Provider client reads the resources from.
+type clientsets struct {
+	kube kclientset.Interface
+	crd  traefikclientset.Interface
+	// inference is nil when the Gateway API Inference Extension support is disabled.
+	inference inferenceclientset.Interface
+}
+
+func createClientsetsFromConfig(c *rest.Config, inference bool) (*clientsets, error) {
 	c.UserAgent = fmt.Sprintf(
 		"%s/%s (%s/%s) kubernetes/crd",
 		filepath.Base(os.Args[0]),
@@ -441,51 +512,60 @@ func createClientsetsFromConfig(c *rest.Config) (kclientset.Interface, traefikcl
 
 	csCrd, err := traefikclientset.NewForConfig(c)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	csKube, err := kclientset.NewForConfig(c)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	return csKube, csCrd, nil
+	cs := &clientsets{kube: csKube, crd: csCrd}
+
+	if inference {
+		cs.inference, err = inferenceclientset.NewForConfig(c)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return cs, nil
 }
 
 // newInClusterClientsets returns the clientsets of a Provider client that is expected to run
 // inside the cluster.
-func newInClusterClientsets(endpoint string) (kclientset.Interface, traefikclientset.Interface, error) {
+func newInClusterClientsets(endpoint string, inference bool) (*clientsets, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create in-cluster configuration: %w", err)
+		return nil, fmt.Errorf("failed to create in-cluster configuration: %w", err)
 	}
 
 	if endpoint != "" {
 		config.Host = endpoint
 	}
 
-	return createClientsetsFromConfig(config)
+	return createClientsetsFromConfig(config, inference)
 }
 
-func newExternalClusterClientsetsFromFile(file string) (kclientset.Interface, traefikclientset.Interface, error) {
+func newExternalClusterClientsetsFromFile(file string, inference bool) (*clientsets, error) {
 	configFromFlags, err := clientcmd.BuildConfigFromFlags("", file)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return createClientsetsFromConfig(configFromFlags)
+	return createClientsetsFromConfig(configFromFlags, inference)
 }
 
 // newExternalClusterClientsets returns the clientsets of a Provider client that may run outside
 // of the cluster.
 // The endpoint parameter must not be empty.
-func newExternalClusterClientsets(endpoint, caFilePath string, token types.FileOrContent) (kclientset.Interface, traefikclientset.Interface, error) {
+func newExternalClusterClientsets(endpoint, caFilePath string, token types.FileOrContent, inference bool) (*clientsets, error) {
 	if endpoint == "" {
-		return nil, nil, errors.New("endpoint missing for external cluster client")
+		return nil, errors.New("endpoint missing for external cluster client")
 	}
 
 	tokenData, err := token.Read()
 	if err != nil {
-		return nil, nil, fmt.Errorf("read token: %w", err)
+		return nil, fmt.Errorf("read token: %w", err)
 	}
 
 	config := &rest.Config{
@@ -496,13 +576,13 @@ func newExternalClusterClientsets(endpoint, caFilePath string, token types.FileO
 	if caFilePath != "" {
 		caData, err := os.ReadFile(caFilePath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read CA file %s: %w", caFilePath, err)
+			return nil, fmt.Errorf("failed to read CA file %s: %w", caFilePath, err)
 		}
 
 		config.TLSClientConfig = rest.TLSClientConfig{CAData: caData}
 	}
 
-	return createClientsetsFromConfig(config)
+	return createClientsetsFromConfig(config, inference)
 }
 
 // translateNotFoundError will translate a "not found" error to a boolean return

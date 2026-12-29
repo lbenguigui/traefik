@@ -181,6 +181,13 @@ spec:
                         description: Service defines an upstream HTTP service to proxy
                           traffic to.
                         properties:
+                          endpointPickerServersTransport:
+                            description: |-
+                              EndpointPickerServersTransport defines the name of the ServersTransport resource
+                              whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                              By default, the certificate of the endpoint picker is not verified.
+                              Can only be used on an InferencePool.
+                            type: string
                           healthCheck:
                             description: Healthcheck defines health checks for ExternalName
                               services.
@@ -252,10 +259,13 @@ spec:
                                 x-kubernetes-int-or-string: true
                             type: object
                           kind:
-                            description: Kind defines the kind of the Service.
+                            description: |-
+                              Kind defines the kind of the Service.
+                              With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                             enum:
                             - Service
                             - TraefikService
+                            - InferencePool
                             type: string
                           middlewares:
                             description: Middlewares defines the list of references
@@ -278,12 +288,12 @@ spec:
                             type: array
                           name:
                             description: |-
-                              Name defines the name of the referenced Kubernetes Service or TraefikService.
-                              The differentiation between the two is specified in the Kind field.
+                              Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                              The differentiation between them is specified in the Kind field.
                             type: string
                           namespace:
                             description: Namespace defines the namespace of the referenced
-                              Kubernetes Service or TraefikService.
+                              Kubernetes Service, TraefikService or InferencePool.
                             type: string
                           nativeLB:
                             description: |-
@@ -354,7 +364,7 @@ spec:
                             description: |-
                               ServersTransport defines the name of ServersTransport resource to use.
                               It allows to configure the transport between Traefik and your servers.
-                              Can only be used on a Kubernetes Service.
+                              Can only be used on a Kubernetes Service or an InferencePool.
                             type: string
                           sticky:
                             description: |-
@@ -1235,6 +1245,13 @@ spec:
                       Service defines the reference to a Kubernetes Service that will serve the error page.
                       More info: https://doc.traefik.io/traefik/v3.8/reference/routing-configuration/http/middlewares/errorpages/#service
                     properties:
+                      endpointPickerServersTransport:
+                        description: |-
+                          EndpointPickerServersTransport defines the name of the ServersTransport resource
+                          whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                          By default, the certificate of the endpoint picker is not verified.
+                          Can only be used on an InferencePool.
+                        type: string
                       healthCheck:
                         description: Healthcheck defines health checks for ExternalName
                           services.
@@ -1306,10 +1323,13 @@ spec:
                             x-kubernetes-int-or-string: true
                         type: object
                       kind:
-                        description: Kind defines the kind of the Service.
+                        description: |-
+                          Kind defines the kind of the Service.
+                          With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                         enum:
                         - Service
                         - TraefikService
+                        - InferencePool
                         type: string
                       middlewares:
                         description: Middlewares defines the list of references to
@@ -1332,12 +1352,12 @@ spec:
                         type: array
                       name:
                         description: |-
-                          Name defines the name of the referenced Kubernetes Service or TraefikService.
-                          The differentiation between the two is specified in the Kind field.
+                          Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                          The differentiation between them is specified in the Kind field.
                         type: string
                       namespace:
                         description: Namespace defines the namespace of the referenced
-                          Kubernetes Service or TraefikService.
+                          Kubernetes Service, TraefikService or InferencePool.
                         type: string
                       nativeLB:
                         description: |-
@@ -1408,7 +1428,7 @@ spec:
                         description: |-
                           ServersTransport defines the name of ServersTransport resource to use.
                           It allows to configure the transport between Traefik and your servers.
-                          Can only be used on a Kubernetes Service.
+                          Can only be used on a Kubernetes Service or an InferencePool.
                         type: string
                       sticky:
                         description: |-
@@ -2372,6 +2392,13 @@ spec:
                         description: Service defines the reference to a Kubernetes
                           Service the records are sent to.
                         properties:
+                          endpointPickerServersTransport:
+                            description: |-
+                              EndpointPickerServersTransport defines the name of the ServersTransport resource
+                              whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                              By default, the certificate of the endpoint picker is not verified.
+                              Can only be used on an InferencePool.
+                            type: string
                           healthCheck:
                             description: Healthcheck defines health checks for ExternalName
                               services.
@@ -2443,10 +2470,13 @@ spec:
                                 x-kubernetes-int-or-string: true
                             type: object
                           kind:
-                            description: Kind defines the kind of the Service.
+                            description: |-
+                              Kind defines the kind of the Service.
+                              With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                             enum:
                             - Service
                             - TraefikService
+                            - InferencePool
                             type: string
                           middlewares:
                             description: Middlewares defines the list of references
@@ -2469,12 +2499,12 @@ spec:
                             type: array
                           name:
                             description: |-
-                              Name defines the name of the referenced Kubernetes Service or TraefikService.
-                              The differentiation between the two is specified in the Kind field.
+                              Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                              The differentiation between them is specified in the Kind field.
                             type: string
                           namespace:
                             description: Namespace defines the namespace of the referenced
-                              Kubernetes Service or TraefikService.
+                              Kubernetes Service, TraefikService or InferencePool.
                             type: string
                           nativeLB:
                             description: |-
@@ -2545,7 +2575,7 @@ spec:
                             description: |-
                               ServersTransport defines the name of ServersTransport resource to use.
                               It allows to configure the transport between Traefik and your servers.
-                              Can only be used on a Kubernetes Service.
+                              Can only be used on a Kubernetes Service or an InferencePool.
                             type: string
                           sticky:
                             description: |-
@@ -2676,6 +2706,13 @@ spec:
                         description: Service defines the reference to a Kubernetes
                           Service the records are sent to.
                         properties:
+                          endpointPickerServersTransport:
+                            description: |-
+                              EndpointPickerServersTransport defines the name of the ServersTransport resource
+                              whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                              By default, the certificate of the endpoint picker is not verified.
+                              Can only be used on an InferencePool.
+                            type: string
                           healthCheck:
                             description: Healthcheck defines health checks for ExternalName
                               services.
@@ -2747,10 +2784,13 @@ spec:
                                 x-kubernetes-int-or-string: true
                             type: object
                           kind:
-                            description: Kind defines the kind of the Service.
+                            description: |-
+                              Kind defines the kind of the Service.
+                              With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                             enum:
                             - Service
                             - TraefikService
+                            - InferencePool
                             type: string
                           middlewares:
                             description: Middlewares defines the list of references
@@ -2773,12 +2813,12 @@ spec:
                             type: array
                           name:
                             description: |-
-                              Name defines the name of the referenced Kubernetes Service or TraefikService.
-                              The differentiation between the two is specified in the Kind field.
+                              Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                              The differentiation between them is specified in the Kind field.
                             type: string
                           namespace:
                             description: Namespace defines the namespace of the referenced
-                              Kubernetes Service or TraefikService.
+                              Kubernetes Service, TraefikService or InferencePool.
                             type: string
                           nativeLB:
                             description: |-
@@ -2849,7 +2889,7 @@ spec:
                             description: |-
                               ServersTransport defines the name of ServersTransport resource to use.
                               It allows to configure the transport between Traefik and your servers.
-                              Can only be used on a Kubernetes Service.
+                              Can only be used on a Kubernetes Service or an InferencePool.
                             type: string
                           sticky:
                             description: |-
@@ -3738,6 +3778,13 @@ spec:
                     description: Fallback defines the fallback service to use when
                       the main service returns an error.
                     properties:
+                      endpointPickerServersTransport:
+                        description: |-
+                          EndpointPickerServersTransport defines the name of the ServersTransport resource
+                          whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                          By default, the certificate of the endpoint picker is not verified.
+                          Can only be used on an InferencePool.
+                        type: string
                       healthCheck:
                         description: Healthcheck defines health checks for ExternalName
                           services.
@@ -3809,10 +3856,13 @@ spec:
                             x-kubernetes-int-or-string: true
                         type: object
                       kind:
-                        description: Kind defines the kind of the Service.
+                        description: |-
+                          Kind defines the kind of the Service.
+                          With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                         enum:
                         - Service
                         - TraefikService
+                        - InferencePool
                         type: string
                       middlewares:
                         description: Middlewares defines the list of references to
@@ -3835,12 +3885,12 @@ spec:
                         type: array
                       name:
                         description: |-
-                          Name defines the name of the referenced Kubernetes Service or TraefikService.
-                          The differentiation between the two is specified in the Kind field.
+                          Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                          The differentiation between them is specified in the Kind field.
                         type: string
                       namespace:
                         description: Namespace defines the namespace of the referenced
-                          Kubernetes Service or TraefikService.
+                          Kubernetes Service, TraefikService or InferencePool.
                         type: string
                       nativeLB:
                         description: |-
@@ -3911,7 +3961,7 @@ spec:
                         description: |-
                           ServersTransport defines the name of ServersTransport resource to use.
                           It allows to configure the transport between Traefik and your servers.
-                          Can only be used on a Kubernetes Service.
+                          Can only be used on a Kubernetes Service or an InferencePool.
                         type: string
                       sticky:
                         description: |-
@@ -3988,6 +4038,13 @@ spec:
                   service:
                     description: Service defines the main service to use.
                     properties:
+                      endpointPickerServersTransport:
+                        description: |-
+                          EndpointPickerServersTransport defines the name of the ServersTransport resource
+                          whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                          By default, the certificate of the endpoint picker is not verified.
+                          Can only be used on an InferencePool.
+                        type: string
                       healthCheck:
                         description: Healthcheck defines health checks for ExternalName
                           services.
@@ -4059,10 +4116,13 @@ spec:
                             x-kubernetes-int-or-string: true
                         type: object
                       kind:
-                        description: Kind defines the kind of the Service.
+                        description: |-
+                          Kind defines the kind of the Service.
+                          With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                         enum:
                         - Service
                         - TraefikService
+                        - InferencePool
                         type: string
                       middlewares:
                         description: Middlewares defines the list of references to
@@ -4085,12 +4145,12 @@ spec:
                         type: array
                       name:
                         description: |-
-                          Name defines the name of the referenced Kubernetes Service or TraefikService.
-                          The differentiation between the two is specified in the Kind field.
+                          Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                          The differentiation between them is specified in the Kind field.
                         type: string
                       namespace:
                         description: Namespace defines the namespace of the referenced
-                          Kubernetes Service or TraefikService.
+                          Kubernetes Service, TraefikService or InferencePool.
                         type: string
                       nativeLB:
                         description: |-
@@ -4161,7 +4221,7 @@ spec:
                         description: |-
                           ServersTransport defines the name of ServersTransport resource to use.
                           It allows to configure the transport between Traefik and your servers.
-                          Can only be used on a Kubernetes Service.
+                          Can only be used on a Kubernetes Service or an InferencePool.
                         type: string
                       sticky:
                         description: |-
@@ -4251,6 +4311,13 @@ spec:
                       description: Service defines an upstream HTTP service to proxy
                         traffic to.
                       properties:
+                        endpointPickerServersTransport:
+                          description: |-
+                            EndpointPickerServersTransport defines the name of the ServersTransport resource
+                            whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                            By default, the certificate of the endpoint picker is not verified.
+                            Can only be used on an InferencePool.
+                          type: string
                         healthCheck:
                           description: Healthcheck defines health checks for ExternalName
                             services.
@@ -4322,10 +4389,13 @@ spec:
                               x-kubernetes-int-or-string: true
                           type: object
                         kind:
-                          description: Kind defines the kind of the Service.
+                          description: |-
+                            Kind defines the kind of the Service.
+                            With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                           enum:
                           - Service
                           - TraefikService
+                          - InferencePool
                           type: string
                         middlewares:
                           description: Middlewares defines the list of references
@@ -4348,12 +4418,12 @@ spec:
                           type: array
                         name:
                           description: |-
-                            Name defines the name of the referenced Kubernetes Service or TraefikService.
-                            The differentiation between the two is specified in the Kind field.
+                            Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                            The differentiation between them is specified in the Kind field.
                           type: string
                         namespace:
                           description: Namespace defines the namespace of the referenced
-                            Kubernetes Service or TraefikService.
+                            Kubernetes Service, TraefikService or InferencePool.
                           type: string
                         nativeLB:
                           description: |-
@@ -4424,7 +4494,7 @@ spec:
                           description: |-
                             ServersTransport defines the name of ServersTransport resource to use.
                             It allows to configure the transport between Traefik and your servers.
-                            Can only be used on a Kubernetes Service.
+                            Can only be used on a Kubernetes Service or an InferencePool.
                           type: string
                         sticky:
                           description: |-
@@ -4503,6 +4573,13 @@ spec:
               mirroring:
                 description: Mirroring defines the Mirroring service configuration.
                 properties:
+                  endpointPickerServersTransport:
+                    description: |-
+                      EndpointPickerServersTransport defines the name of the ServersTransport resource
+                      whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                      By default, the certificate of the endpoint picker is not verified.
+                      Can only be used on an InferencePool.
+                    type: string
                   healthCheck:
                     description: Healthcheck defines health checks for ExternalName
                       services.
@@ -4574,10 +4651,13 @@ spec:
                         x-kubernetes-int-or-string: true
                     type: object
                   kind:
-                    description: Kind defines the kind of the Service.
+                    description: |-
+                      Kind defines the kind of the Service.
+                      With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                     enum:
                     - Service
                     - TraefikService
+                    - InferencePool
                     type: string
                   maxBodySize:
                     description: |-
@@ -4615,6 +4695,13 @@ spec:
                     items:
                       description: MirrorService holds the mirror configuration.
                       properties:
+                        endpointPickerServersTransport:
+                          description: |-
+                            EndpointPickerServersTransport defines the name of the ServersTransport resource
+                            whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                            By default, the certificate of the endpoint picker is not verified.
+                            Can only be used on an InferencePool.
+                          type: string
                         healthCheck:
                           description: Healthcheck defines health checks for ExternalName
                             services.
@@ -4686,10 +4773,13 @@ spec:
                               x-kubernetes-int-or-string: true
                           type: object
                         kind:
-                          description: Kind defines the kind of the Service.
+                          description: |-
+                            Kind defines the kind of the Service.
+                            With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                           enum:
                           - Service
                           - TraefikService
+                          - InferencePool
                           type: string
                         middlewares:
                           description: Middlewares defines the list of references
@@ -4712,12 +4802,12 @@ spec:
                           type: array
                         name:
                           description: |-
-                            Name defines the name of the referenced Kubernetes Service or TraefikService.
-                            The differentiation between the two is specified in the Kind field.
+                            Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                            The differentiation between them is specified in the Kind field.
                           type: string
                         namespace:
                           description: Namespace defines the namespace of the referenced
-                            Kubernetes Service or TraefikService.
+                            Kubernetes Service, TraefikService or InferencePool.
                           type: string
                         nativeLB:
                           description: |-
@@ -4793,7 +4883,7 @@ spec:
                           description: |-
                             ServersTransport defines the name of ServersTransport resource to use.
                             It allows to configure the transport between Traefik and your servers.
-                            Can only be used on a Kubernetes Service.
+                            Can only be used on a Kubernetes Service or an InferencePool.
                           type: string
                         sticky:
                           description: |-
@@ -4870,12 +4960,12 @@ spec:
                     type: array
                   name:
                     description: |-
-                      Name defines the name of the referenced Kubernetes Service or TraefikService.
-                      The differentiation between the two is specified in the Kind field.
+                      Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                      The differentiation between them is specified in the Kind field.
                     type: string
                   namespace:
                     description: Namespace defines the namespace of the referenced
-                      Kubernetes Service or TraefikService.
+                      Kubernetes Service, TraefikService or InferencePool.
                     type: string
                   nativeLB:
                     description: |-
@@ -4945,7 +5035,7 @@ spec:
                     description: |-
                       ServersTransport defines the name of ServersTransport resource to use.
                       It allows to configure the transport between Traefik and your servers.
-                      Can only be used on a Kubernetes Service.
+                      Can only be used on a Kubernetes Service or an InferencePool.
                     type: string
                   sticky:
                     description: |-
@@ -5036,6 +5126,13 @@ spec:
                       description: Service defines an upstream HTTP service to proxy
                         traffic to.
                       properties:
+                        endpointPickerServersTransport:
+                          description: |-
+                            EndpointPickerServersTransport defines the name of the ServersTransport resource
+                            whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+                            By default, the certificate of the endpoint picker is not verified.
+                            Can only be used on an InferencePool.
+                          type: string
                         healthCheck:
                           description: Healthcheck defines health checks for ExternalName
                             services.
@@ -5107,10 +5204,13 @@ spec:
                               x-kubernetes-int-or-string: true
                           type: object
                         kind:
-                          description: Kind defines the kind of the Service.
+                          description: |-
+                            Kind defines the kind of the Service.
+                            With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
                           enum:
                           - Service
                           - TraefikService
+                          - InferencePool
                           type: string
                         middlewares:
                           description: Middlewares defines the list of references
@@ -5133,12 +5233,12 @@ spec:
                           type: array
                         name:
                           description: |-
-                            Name defines the name of the referenced Kubernetes Service or TraefikService.
-                            The differentiation between the two is specified in the Kind field.
+                            Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+                            The differentiation between them is specified in the Kind field.
                           type: string
                         namespace:
                           description: Namespace defines the namespace of the referenced
-                            Kubernetes Service or TraefikService.
+                            Kubernetes Service, TraefikService or InferencePool.
                           type: string
                         nativeLB:
                           description: |-
@@ -5209,7 +5309,7 @@ spec:
                           description: |-
                             ServersTransport defines the name of ServersTransport resource to use.
                             It allows to configure the transport between Traefik and your servers.
-                            Can only be used on a Kubernetes Service.
+                            Can only be used on a Kubernetes Service or an InferencePool.
                           type: string
                         sticky:
                           description: |-

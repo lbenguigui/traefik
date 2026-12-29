@@ -267,6 +267,10 @@ const (
 	EndpointPickerFailClose = "FailClose"
 )
 
+// DefaultEndpointPickerTimeout is the default maximum duration to wait for an endpoint picker to pick a server.
+// It is long because an endpoint picker can queue the requests while the model servers are saturated.
+const DefaultEndpointPickerTimeout = ptypes.Duration(5 * time.Minute)
+
 // +k8s:deepcopy-gen=true
 
 // InferencePool is a pool of model servers where an endpoint picker chooses the server of each request.
@@ -274,6 +278,11 @@ type InferencePool struct {
 	EndpointPicker   EndpointPicker `json:"endpointPicker" toml:"endpointPicker" yaml:"endpointPicker" export:"true"`
 	Servers          []Server       `json:"servers,omitempty" toml:"servers,omitempty" yaml:"servers,omitempty" label-slice-as-struct:"server" export:"true"`
 	ServersTransport string         `json:"serversTransport,omitempty" toml:"serversTransport,omitempty" yaml:"serversTransport,omitempty" export:"true"`
+}
+
+// SetDefaults sets the default values for an InferencePool.
+func (i *InferencePool) SetDefaults() {
+	i.EndpointPicker.Timeout = DefaultEndpointPickerTimeout
 }
 
 // +k8s:deepcopy-gen=true
@@ -284,6 +293,10 @@ type EndpointPicker struct {
 	Address string `json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty"`
 	// FailureMode is FailOpen or FailClose, FailClose by default.
 	FailureMode string `json:"failureMode,omitempty" toml:"failureMode,omitempty" yaml:"failureMode,omitempty" export:"true"`
+	// Timeout is the maximum duration to wait for the pick of a server, not for the response. If zero, no timeout exists.
+	Timeout ptypes.Duration `json:"timeout,omitempty" toml:"timeout,omitempty" yaml:"timeout,omitempty" export:"true"`
+	// ServersTransport provides the TLS configuration of the connection. If empty, the certificate of the picker is not verified.
+	ServersTransport string `json:"serversTransport,omitempty" toml:"serversTransport,omitempty" yaml:"serversTransport,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

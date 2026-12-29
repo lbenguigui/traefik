@@ -198,8 +198,8 @@ func (s *GatewayAPIInferenceConformanceSuite) TestK8sGatewayAPIInferenceConforma
 			ConformanceReport:                   *report,
 		}
 
-		require.NoError(s.T(), os.MkdirAll("gateway-api-inference-conformance-reports", 0o755))
-		outFile := filepath.Join("gateway-api-inference-conformance-reports", fmt.Sprintf("%s-%s-report.yaml", inferenceExtensionVersion, report.Version))
+		require.NoError(s.T(), os.MkdirAll("./gateway-api-inference-conformance-reports/"+inferenceExtensionVersion, 0o755))
+		outFile := filepath.Join("gateway-api-inference-conformance-reports/"+inferenceExtensionVersion, fmt.Sprintf("%s-%s-%s-report.yaml", report.GatewayAPIChannel, report.Version, report.Mode))
 		require.NoError(s.T(), inferenceReport.WriteReport(s.T().Logf, outFile))
 	})
 

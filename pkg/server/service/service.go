@@ -602,7 +602,16 @@ func (m *Manager) getInferencePoolServiceHandler(ctx context.Context, serviceNam
 		info.UpdateServerStatus(target.String(), runtime.StatusUp)
 	}
 
-	return inferencepool.New(ctx, pool.EndpointPicker, servers, fallback)
+	pickerTLSConfig := inferencepool.UnverifiedTLSConfig
+	if pool.EndpointPicker.ServersTransport != "" {
+		var err error
+		pickerTLSConfig, err = m.transportManager.GetTLSConfig(provider.GetQualifiedName(ctx, pool.EndpointPicker.ServersTransport))
+		if err != nil {
+			return nil, fmt.Errorf("getting endpoint picker TLS configuration: %w", err)
+		}
+	}
+
+	return inferencepool.New(ctx, pool.EndpointPicker, pickerTLSConfig, servers, fallback)
 }
 
 type serverBalancer interface {

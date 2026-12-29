@@ -36,14 +36,16 @@ import (
 //
 // LoadBalancerSpec defines the desired state of LoadBalancer.
 // It can reference either a Kubernetes Service object (a load-balancer of servers),
-// or a TraefikService object (a load-balancer of Traefik services).
+// a TraefikService object (a load-balancer of Traefik services),
+// or an InferencePool object (a pool of model servers fronted by an endpoint picker).
 type LoadBalancerSpecApplyConfiguration struct {
-	// Name defines the name of the referenced Kubernetes Service or TraefikService.
-	// The differentiation between the two is specified in the Kind field.
+	// Name defines the name of the referenced Kubernetes Service, TraefikService or InferencePool.
+	// The differentiation between them is specified in the Kind field.
 	Name *string `json:"name,omitempty"`
 	// Kind defines the kind of the Service.
+	// With InferencePool, only the namespace, middlewares, serversTransport and endpointPickerServersTransport options apply.
 	Kind *string `json:"kind,omitempty"`
-	// Namespace defines the namespace of the referenced Kubernetes Service or TraefikService.
+	// Namespace defines the namespace of the referenced Kubernetes Service, TraefikService or InferencePool.
 	Namespace *string `json:"namespace,omitempty"`
 	// Middlewares defines the list of references to Middleware resources to apply to the service.
 	Middlewares []MiddlewareRefApplyConfiguration `json:"middlewares,omitempty"`
@@ -68,8 +70,13 @@ type LoadBalancerSpecApplyConfiguration struct {
 	ResponseForwarding *ResponseForwardingApplyConfiguration `json:"responseForwarding,omitempty"`
 	// ServersTransport defines the name of ServersTransport resource to use.
 	// It allows to configure the transport between Traefik and your servers.
-	// Can only be used on a Kubernetes Service.
+	// Can only be used on a Kubernetes Service or an InferencePool.
 	ServersTransport *string `json:"serversTransport,omitempty"`
+	// EndpointPickerServersTransport defines the name of the ServersTransport resource
+	// whose TLS options apply to the connection between Traefik and the endpoint picker of an InferencePool.
+	// By default, the certificate of the endpoint picker is not verified.
+	// Can only be used on an InferencePool.
+	EndpointPickerServersTransport *string `json:"endpointPickerServersTransport,omitempty"`
 	// Weight defines the weight and should only be specified when Name references a TraefikService object
 	// (and to be precise, one that embeds a Weighted Round Robin).
 	Weight *int `json:"weight,omitempty"`
@@ -185,6 +192,14 @@ func (b *LoadBalancerSpecApplyConfiguration) WithResponseForwarding(value *Respo
 // If called multiple times, the ServersTransport field is set to the value of the last call.
 func (b *LoadBalancerSpecApplyConfiguration) WithServersTransport(value string) *LoadBalancerSpecApplyConfiguration {
 	b.ServersTransport = &value
+	return b
+}
+
+// WithEndpointPickerServersTransport sets the EndpointPickerServersTransport field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EndpointPickerServersTransport field is set to the value of the last call.
+func (b *LoadBalancerSpecApplyConfiguration) WithEndpointPickerServersTransport(value string) *LoadBalancerSpecApplyConfiguration {
+	b.EndpointPickerServersTransport = &value
 	return b
 }
 
